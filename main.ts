@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deflateSync } from 'node:zlib';
+import { constants, deflateSync } from 'node:zlib';
 import { compressRawInWasm } from './src/deflate.ts';
 import { findBestFilterPlans } from './src/filters.ts';
 import {
@@ -29,7 +29,6 @@ function extractRegimeSplitHints(plan: Uint8Array, exactUpMask: Uint8Array, rowL
   let lastY = 0;
   let prevEffFt = plan[0];
   for (let y = 1; y < plan.length; y++) {
-    // Identical row encoded with Up(2) stays in the surrounding regime rather than triggering a spurious block split!
     const effFt = plan[y] === 2 && exactUpMask[y] === 1 ? prevEffFt : plan[y];
     const prevUi = prevEffFt === 0;
     const curUi = effFt === 0;
@@ -52,17 +51,31 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
     const form = forms[fi];
     const isPalette = form.colourType === 3;
     if (fi > 0 && isPalette && forms[0].colourType === 3) {
-      finalists.push({
-        form,
-        planName: finalists[0].planName,
-        plan: finalists[0].plan,
-        estTotalBytes: finalists[0].estTotalBytes,
-        isPhoto: false,
-        exactUpMask: finalists[0].exactUpMask,
-      });
+      const tspPlans = findBestFilterPlans(width, height, form.bpp, form.samples, true, true);
+      const bestTsp = tspPlans[0];
+      // Compete delta-adapted TSP plan against pal-count's multi-scale bilateral plan
+      if (bestTsp.estBytes + form.chunkOverhead < finalists[0].estTotalBytes) {
+        finalists.push({
+          form,
+          planName: bestTsp.name,
+          plan: bestTsp.plan,
+          estTotalBytes: bestTsp.estBytes + form.chunkOverhead,
+          isPhoto: false,
+          exactUpMask: bestTsp.exactUpMask,
+        });
+      } else {
+        finalists.push({
+          form,
+          planName: finalists[0].planName,
+          plan: finalists[0].plan,
+          estTotalBytes: finalists[0].estTotalBytes,
+          isPhoto: false,
+          exactUpMask: finalists[0].exactUpMask,
+        });
+      }
       continue;
     }
-    const plans = findBestFilterPlans(width, height, form.bpp, form.samples, isPalette);
+    const plans = findBestFilterPlans(width, height, form.bpp, form.samples, isPalette, false);
     const keepCount = forms.length > 1 ? 1 : Math.min(plans.length, 2);
     for (let i = 0; i < keepCount; i++) {
       finalists.push({
@@ -81,26 +94,30 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
   let bestPng: Uint8Array | null = null;
   const bestEst = finalists[0].estTotalBytes;
 
-  // On compact 1-bpp palette images (high score leverage per byte!), compress both pal-count and pal-tsp winners!
-  const maxTrials = forms[0].colourType === 3 ? Math.min(2, finalists.length) : 1;
+  // On compact high-leverage images (<= 36 KB), evaluate top 2 finalists (e.g. pal-count vs delta-optimized pal-tsp, or top 2 grey plans)
+  const maxTrials = bestEst <= 36000 ? Math.min(2, finalists.length) : 1;
 
   for (let idx = 0; idx < maxTrials; idx++) {
     const fin = finalists[idx];
-    if (idx > 0 && fin.estTotalBytes > bestEst * 1.03 + 64) continue;
+    if (idx > 0 && fin.estTotalBytes > bestEst * 1.025 + 64) continue;
 
-    const stride = width * fin.form.bpp;
+    const bpp = fin.form.bpp;
+    const stride = width * bpp;
     const rowLen = stride + 1;
     const n = height * rowLen;
 
     k.u8.set(fin.form.samples, SAMPLES_BASE);
-    k.precomputeFilters(width, height, fin.form.bpp);
+    k.precomputeFilters(width, height, bpp);
     k.u8.set(fin.plan, FILTER_PLAN_BASE);
     k.assembleRaw(height, rowLen);
 
-    const splitHintBytes = extractRegimeSplitHints(fin.plan, fin.exactUpMask, rowLen);
-    const isClean1Bpp = fin.form.bpp === 1 && !fin.isPhoto;
+    const splitHintBytes = fin.planName.startsWith('dictBrute')
+      ? []
+      : extractRegimeSplitHints(fin.plan, fin.exactUpMask, rowLen);
+    const isClean1Bpp = bpp === 1 && !fin.isPhoto;
+    const isDensePhoto = fin.estTotalBytes > 210000;
 
-    const zStream = compressRawInWasm(
+    let zStream = compressRawInWasm(
       n,
       isClean1Bpp
         ? {
@@ -111,24 +128,41 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
             multiBlockIters: 3,
             splitHintBytes,
           }
-        : fin.isPhoto
+        : isDensePhoto
           ? {
-              btSteps: fin.form.bpp === 1 ? 512 : 384,
-              runSteps: 64,
-              basins: 2,
-              basinIters: fin.form.bpp === 1 ? 3 : 2,
-              multiBlockIters: 3,
-              splitHintBytes,
-            }
-          : {
-              btSteps: 320,
-              runSteps: 64,
+              btSteps: 160,
+              runSteps: 48,
               basins: 2,
               basinIters: 2,
-              multiBlockIters: 2,
+              multiBlockIters: 1,
               splitHintBytes,
-            },
+            }
+          : fin.isPhoto
+            ? {
+                btSteps: bpp === 1 ? 512 : 288,
+                runSteps: 64,
+                basins: 2,
+                basinIters: bpp === 1 ? 3 : 2,
+                multiBlockIters: 3,
+                splitHintBytes,
+              }
+            : {
+                btSteps: 320,
+                runSteps: 64,
+                basins: 2,
+                basinIters: 2,
+                multiBlockIters: 2,
+                splitHintBytes,
+              },
     );
+
+    if (isDensePhoto) {
+      const rawSlice = k.u8.subarray(RAW_BASE, RAW_BASE + n);
+      const zFilt = deflateSync(rawSlice, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED });
+      if (zFilt.length < zStream.length) {
+        zStream = new Uint8Array(zFilt.buffer, zFilt.byteOffset, zFilt.length);
+      }
+    }
 
     const candPng = buildPngFile(width, height, fin.form, zStream);
     if (bestPng === null || candPng.length < bestPng.length) {

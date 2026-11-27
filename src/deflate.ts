@@ -187,7 +187,6 @@ export function splitBlocksOptimal(
   for (let t = step; t < tokCount; t += step) {
     candSet.add(t);
   }
-  // Inject exact token indices corresponding to filter-regime transition byte offsets!
   if (splitHintBytes.length > 0) {
     let tIdx = 0;
     for (let h = 0; h < splitHintBytes.length; h++) {
@@ -323,10 +322,6 @@ export function splitBlocksOptimal(
   splitTokens.push(0);
   splitTokens.reverse();
 
-  while (splitTokens.length - 1 > 64) {
-    splitTokens.splice(1, 1);
-  }
-
   if (splitTokens.length > 2) {
     const litL = new Uint32Array(286);
     const distL = new Uint32Array(30);
@@ -417,7 +412,7 @@ export function splitBlocksOptimal(
       if (!anyMoved) break;
     }
 
-    // Exact Adjacent-Block Merge Pass: eliminate any split whose combined exact block bits <= sum of parts!
+    // Exact Adjacent-Block Merge Pass
     let mergedAny = true;
     while (mergedAny && splitTokens.length > 2) {
       mergedAny = false;
@@ -444,6 +439,20 @@ export function splitBlocksOptimal(
         }
       }
     }
+  }
+
+  // Enforce <= 64 blocks for COST_TABLES_BASE by merging smallest adjacent pair
+  while (splitTokens.length - 1 > 64) {
+    let bestM = 1;
+    let bestSpan = 1e18;
+    for (let m = 1; m < splitTokens.length - 1; m++) {
+      const span = splitTokens[m + 1] - splitTokens[m - 1];
+      if (span < bestSpan) {
+        bestSpan = span;
+        bestM = m;
+      }
+    }
+    splitTokens.splice(bestM, 1);
   }
 
   const slices: LzBlockSlice[] = [];
@@ -476,11 +485,11 @@ let sharedRawOffBuf: Uint32Array | null = null;
 
 export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Array {
   const k = getWasmKernels();
-  const btSteps = opts.btSteps ?? 512;
+  const btSteps = opts.btSteps ?? 384;
   const runSteps = opts.runSteps ?? 64;
   const numBasins = opts.basins ?? 2;
-  const basinIters = opts.basinIters ?? 3;
-  const multiBlockIters = opts.multiBlockIters ?? 3;
+  const basinIters = opts.basinIters ?? 2;
+  const multiBlockIters = opts.multiBlockIters ?? 2;
   const splitHintBytes = opts.splitHintBytes ?? [];
 
   if (sharedTokBuf === null || sharedTokBuf.length < n + 4) {
@@ -493,7 +502,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   const rawView = k.u8.subarray(RAW_BASE, RAW_BASE + n);
   const choiceView = k.u32.subarray(CHOICE_BASE >> 2, (CHOICE_BASE >> 2) + n);
 
-  // 1. Precompute Unified 256K-BT3 + Symmetric Run-Transition Pareto Matches ONCE!
+  // 1. Precompute Alias-Free 64K-Ring 256K-BT3 + Symmetric Run-Transition Pareto Matches ONCE!
   k.findAllMatches(n, btSteps, runSteps);
 
   let bestZlib: Uint8Array | null = null;
@@ -509,7 +518,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     let parsed: ParsedTokens | null = null;
 
     if (basin === 0) {
-      // Basin 0: Global Fixed-Huffman / aggressive LZ77 seed -> smooth Shannon -> Katajainen!
+      // Basin 0: Global Fixed-Huffman seed -> smooth Shannon -> Katajainen
       k.i32[BLOCK_STARTS_BASE >> 2] = 0;
       setFixedCostTable(k.i32, 0);
       for (let it = 0; it < basinIters; it++) {
@@ -521,9 +530,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         }
       }
     } else if (basin === 1) {
-      // Basin 1: Local-Block-Adapted Z_FILTERED / Raw-Byte Entropy Seed!
-      // Partitions the image into ~96 KB chunks from Pass 1 so UI bands and Photo/Shadow bands
-      // immediately price literals & short distances using their true local distribution!
+      // Basin 1: Local-Block-Adapted Z_FILTERED / Raw-Byte Entropy Seed (~96 KB chunks)
       const seedBlocks = Math.min(32, Math.max(1, Math.round(n / 98304)));
       const chunkBytes = Math.ceil(n / seedBlocks);
       const shortDist = new Uint32Array(30);
@@ -565,15 +572,15 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         }
       }
     } else {
-      // Basin 2 (for compact 1-bpp images): RLE / ultra-close distance prior!
+      // Basin 2 (for compact high-leverage 1-bpp images): RLE / close-stride prior
       k.i32[BLOCK_STARTS_BASE >> 2] = 0;
       blkLit.fill(0);
       for (let i = 0; i < n; i++) blkLit[rawView[i]]++;
-      blkLit[257 + 28] = Math.max(8, Math.floor(n / 512)); // favor 258-byte runs
+      blkLit[257 + 28] = Math.max(8, Math.floor(n / 512));
       for (let lc = 0; lc < 28; lc++) blkLit[257 + lc] = Math.max(2, Math.floor(n / (256 * (lc + 2))));
       blkDist.fill(1);
-      blkDist[0] = 4096; // dist = 1
-      for (let d = 1; d < 30; d++) blkDist[d] = Math.max(2, Math.floor(1024 / (d + 1)));
+      blkDist[0] = 4096;
+      for (let d = 1; d < 30; d++) blkDist[d] += Math.max(2, Math.floor(1024 / (d + 1)));
       setEntropyCostTable(k.i32, 0, blkLit, blkDist, 0.5);
 
       for (let it = 0; it < basinIters; it++) {
@@ -598,7 +605,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     }
   }
 
-  // Joint Multi-Block Global-Window Exact-258 Re-Parsing + Block Boundary Re-Optimization!
+  // Joint Multi-Block Global-Window Exact-258 Re-Parsing + Block Boundary Re-Optimization
   let curBlocks = bestBlocks!;
   let curTokens = bestTokensSnapshot!;
   let curRawOff = bestTokRawOffSnapshot!;
@@ -631,7 +638,6 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     k.optimalParseBackward(n, M);
     const reparsed = extractTokens(rawView, choiceView, n, tokensBuf, rawOffBuf);
 
-    // Snap blocks in O(M) on intermediate rounds; run full O(K^2) re-split + boundary polish on final round!
     const snapped: LzBlockSlice[] = [];
     let tIdx = 0;
     for (let m = 0; m < M; m++) {
@@ -665,6 +671,48 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       if (candZlib.length < bestZlib!.length) {
         bestZlib = candZlib;
         curBlocks = reSplitBlocks;
+        const F = curBlocks.length;
+        if (F > 1) {
+          for (let m = 0; m < F; m++) {
+            const blk = curBlocks[m];
+            k.i32[(BLOCK_STARTS_BASE >> 2) + m] = blk.rawStart;
+            blkLit.fill(0);
+            blkDist.fill(0);
+            for (let t = blk.tokenStart; t < blk.tokenEnd; t++) {
+              const tok = reparsed.tokens[t];
+              const dist = tok >>> 16;
+              if (dist === 0) blkLit[rawView[reparsed.tokRawOff[t]]]++;
+              else {
+                blkLit[257 + LEN_CODE[tok & 0xffff]]++;
+                blkDist[DIST_CODE[dist]]++;
+              }
+            }
+            setExactHuffmanCostTable(k.i32, m, blkLit, blkDist);
+          }
+          k.optimalParseBackward(n, F);
+          const aligned = extractTokens(rawView, choiceView, n, tokensBuf, rawOffBuf);
+          const finSnapped: LzBlockSlice[] = [];
+          let ftIdx = 0;
+          for (let m = 0; m < F; m++) {
+            const fts = ftIdx;
+            const fEnd = m === F - 1 ? n : curBlocks[m].rawEnd;
+            while (ftIdx < aligned.count && aligned.tokRawOff[ftIdx] < fEnd) ftIdx++;
+            if (ftIdx > fts) {
+              finSnapped.push({
+                tokenStart: fts,
+                tokenEnd: ftIdx,
+                rawStart: aligned.tokRawOff[fts],
+                rawEnd: aligned.tokRawOff[ftIdx],
+              });
+            }
+          }
+          if (finSnapped.length > 0) {
+            const finZlib = encodeZlibFromBlocks(rawView, aligned.tokens, aligned.count, finSnapped);
+            if (finZlib.length < bestZlib!.length) {
+              bestZlib = finZlib;
+            }
+          }
+        }
       }
     }
   }
