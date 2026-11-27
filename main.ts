@@ -113,11 +113,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
           }
         : fin.isPhoto
           ? {
-              btSteps: fin.form.bpp === 1 ? 512 : 320,
+              btSteps: fin.form.bpp === 1 ? 512 : 384,
               runSteps: 64,
               basins: 2,
               basinIters: fin.form.bpp === 1 ? 3 : 2,
-              multiBlockIters: fin.form.bpp === 1 ? 3 : 2,
+              multiBlockIters: 3,
               splitHintBytes,
             }
           : {
