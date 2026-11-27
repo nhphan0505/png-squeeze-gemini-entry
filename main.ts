@@ -51,6 +51,17 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
   for (let fi = 0; fi < forms.length; fi++) {
     const form = forms[fi];
     const isPalette = form.colourType === 3;
+    if (fi > 0 && isPalette && forms[0].colourType === 3) {
+      finalists.push({
+        form,
+        planName: finalists[0].planName,
+        plan: finalists[0].plan,
+        estTotalBytes: finalists[0].estTotalBytes,
+        isPhoto: false,
+        exactUpMask: finalists[0].exactUpMask,
+      });
+      continue;
+    }
     const plans = findBestFilterPlans(width, height, form.bpp, form.samples, isPalette);
     const keepCount = forms.length > 1 ? 1 : Math.min(plans.length, 2);
     for (let i = 0; i < keepCount; i++) {
@@ -93,24 +104,24 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
       n,
       isClean1Bpp
         ? {
-            btSteps: 768,
+            btSteps: 640,
             runSteps: 96,
-            basins: fin.form.colourType === 3 ? 3 : 2,
-            basinIters: fin.form.colourType === 3 ? 3 : 2,
+            basins: 2,
+            basinIters: 2,
             multiBlockIters: 3,
             splitHintBytes,
           }
         : fin.isPhoto
           ? {
-              btSteps: fin.form.bpp === 1 ? 512 : 448,
+              btSteps: fin.form.bpp === 1 ? 512 : 320,
               runSteps: 64,
               basins: 2,
               basinIters: fin.form.bpp === 1 ? 3 : 2,
-              multiBlockIters: 3,
+              multiBlockIters: fin.form.bpp === 1 ? 3 : 2,
               splitHintBytes,
             }
           : {
-              btSteps: 384,
+              btSteps: 320,
               runSteps: 64,
               basins: 2,
               basinIters: 2,
