@@ -593,7 +593,7 @@ function encodeBestHeaderFromLengths(
 
   if (exactRleDp) {
     let dpSeedLengths = bestPreLengths!;
-    for (let dpIter = 0; dpIter < 2; dpIter++) {
+    for (let dpIter = 0; dpIter < 3; dpIter++) {
       const dpRle = encodePrecodeOptimalDp(combined, dpSeedLengths);
       const sc = scorePrecodeStream(dpRle);
       dpSeedLengths = sc.preLengths;
@@ -653,8 +653,9 @@ function buildDynamicBlockSpecForCaps(
 }
 
 /**
- * Kraft-Exact Pair-Swap Precode RLE Repair: swaps codeword lengths `L` <-> `L+1` within the same
- * tree when extending/bridging an `L`-run in the header saves more precode bits than the payload delta.
+ * Kraft-Exact Header RLE Repair:
+ * 1) Bidirectional equal-pair swaps (`L+1 <-> L`) on `litLenLengths` and `distLengths`.
+ * 2) Kraft 0-Hole Bridge (`0 -> L` on an isolated unused hole paired with `L-1 -> L` demotion, `2^{-(L-1)} = 2^{-L} + 2^{-L}`).
  */
 function repairHeaderRleKraftExact(
   litFreq: Uint32Array,
@@ -665,7 +666,9 @@ function repairHeaderRleKraftExact(
   const ll = seed.litLenLengths.slice();
   const dl = seed.distLengths.slice();
   const hlit = seed.hlit;
+  const hdist = seed.hdist;
 
+  // 1a. Down-swap u: lu -> lu - 1, isolated donor v: lu - 1 -> lu
   for (let u = 0; u < hlit; u++) {
     const lu = ll[u];
     if (lu < 2) continue;
@@ -674,7 +677,6 @@ function repairHeaderRleKraftExact(
     const rightMatch = u + 1 < hlit && ll[u + 1] === targetL;
     if (!leftMatch && !rightMatch) continue;
 
-    // Find lowest-frequency isolated donor v with ll[v] === targetL
     let bestV = -1;
     let bestVf = 0x7fffffff;
     for (let v = 0; v < hlit; v++) {
@@ -686,16 +688,110 @@ function repairHeaderRleKraftExact(
         bestV = v;
       }
     }
-    if (bestV === -1 || bestVf - litFreq[u] > 4) continue;
+    if (bestV === -1 || bestVf - litFreq[u] > 8) continue;
 
     ll[u] = targetL;
     ll[bestV] = lu;
-    const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl, true);
+    const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
     if (cand.totalBits < best.totalBits) {
       best = cand;
     } else {
       ll[u] = lu;
       ll[bestV] = targetL;
+    }
+  }
+
+  // 1b. Up-swap u: lu -> lu + 1 when bridging [lu+1, lu, lu+1], paired with highest-freq isolated v: lu + 1 -> lu
+  for (let u = 1; u + 1 < hlit; u++) {
+    const lu = ll[u];
+    if (lu < 1 || lu >= 15) continue;
+    const targetL = lu + 1;
+    if (ll[u - 1] !== targetL || ll[u + 1] !== targetL) continue;
+
+    let bestV = -1;
+    let bestVf = -1;
+    for (let v = 0; v < hlit; v++) {
+      if (v === u || v === u - 1 || v === u + 1 || ll[v] !== targetL) continue;
+      if ((v > 0 && ll[v - 1] === targetL) && (v + 1 < hlit && ll[v + 1] === targetL)) continue;
+      const vf = litFreq[v];
+      if (vf > bestVf) {
+        bestVf = vf;
+        bestV = v;
+      }
+    }
+    if (bestV === -1 || litFreq[u] - bestVf > 8) continue;
+
+    ll[u] = targetL;
+    ll[bestV] = lu;
+    const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
+    if (cand.totalBits < best.totalBits) {
+      best = cand;
+    } else {
+      ll[u] = lu;
+      ll[bestV] = targetL;
+    }
+  }
+
+  // 2. Kraft 0-Hole Bridge: fill isolated 0-hole between targetL neighbors by demoting lowest-freq v from targetL-1 -> targetL
+  for (let hole = 1; hole + 1 < hlit; hole++) {
+    if (ll[hole] !== 0 || litFreq[hole] !== 0) continue;
+    const leftL = ll[hole - 1];
+    const rightL = ll[hole + 1];
+    const targetL = leftL >= 2 && leftL === rightL ? leftL : 0;
+    if (targetL < 2) continue;
+
+    let bestV = -1;
+    let bestVf = 0x7fffffff;
+    const donorL = targetL - 1;
+    for (let v = 0; v < hlit; v++) {
+      if (ll[v] !== donorL) continue;
+      if ((v > 0 && ll[v - 1] === donorL) && (v + 1 < hlit && ll[v + 1] === donorL)) continue;
+      const vf = litFreq[v];
+      if (vf < bestVf) {
+        bestVf = vf;
+        bestV = v;
+      }
+    }
+    if (bestV === -1 || bestVf > 8) continue;
+
+    ll[hole] = targetL;
+    ll[bestV] = targetL;
+    const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
+    if (cand.totalBits < best.totalBits) {
+      best = cand;
+    } else {
+      ll[hole] = 0;
+      ll[bestV] = donorL;
+    }
+  }
+
+  // 3. Distance tree equal-pair swap
+  if (hdist >= 3) {
+    for (let u = 0; u < hdist; u++) {
+      const lu = dl[u];
+      if (lu < 2) continue;
+      const targetL = lu - 1;
+      if (!(u > 0 && dl[u - 1] === targetL) && !(u + 1 < hdist && dl[u + 1] === targetL)) continue;
+      let bestV = -1;
+      let bestVf = 0x7fffffff;
+      for (let v = 0; v < hdist; v++) {
+        if (v === u || dl[v] !== targetL) continue;
+        if ((v > 0 && dl[v - 1] === targetL) || (v + 1 < hdist && dl[v + 1] === targetL)) continue;
+        if (distFreq[v] < bestVf) {
+          bestVf = distFreq[v];
+          bestV = v;
+        }
+      }
+      if (bestV === -1 || bestVf - distFreq[u] > 8) continue;
+      dl[u] = targetL;
+      dl[bestV] = lu;
+      const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
+      if (cand.totalBits < best.totalBits) {
+        best = cand;
+      } else {
+        dl[u] = lu;
+        dl[bestV] = targetL;
+      }
     }
   }
 
@@ -844,6 +940,7 @@ export function measureZlibExactBytes(
   raw: Uint8Array,
   tokens: Uint32Array,
   blocks: LzBlockSlice[],
+  fullExact = false,
 ): number {
   let bitOffset = 16;
   const litFreq = new Uint32Array(286);
@@ -869,7 +966,9 @@ export function measureZlibExactBytes(
     }
     litFreq[256] = 1;
 
-    const dynBits = computeDynamicBlockBitsFast(litFreq, distFreq);
+    const dynBits = fullExact
+      ? buildDynamicBlockSpec(litFreq, distFreq, true).totalBits
+      : computeDynamicBlockBitsFast(litFreq, distFreq);
     const fixedBits = computeFixedBlockBits(litFreq, distFreq);
     const numStoredChunks = Math.max(1, Math.ceil(rawLen / 65535));
     const curBitMod8 = bitOffset & 7;

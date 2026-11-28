@@ -16,6 +16,7 @@ import {
   BLK_DFREQ_BASE,
   BLK_END_TOK_BASE,
   BLOCK_STARTS_BASE,
+  BPP_PARAM_BASE,
   COST_TABLES_BASE,
   DIST_FREQ_OUT_BASE,
   getWasmKernels,
@@ -156,6 +157,226 @@ function exactSliceBits(
   return Math.min(dynBits, fixBits, storedBits);
 }
 
+function detectTokenJsdPeaks(
+  raw: Uint8Array,
+  tokens: Uint32Array,
+  tokRawOff: Uint32Array,
+  tokCount: number,
+  maxPeaks: number,
+): number[] {
+  const W = 128;
+  const numW = Math.floor(tokCount / W);
+  if (numW < 6 || maxPeaks <= 0) return [];
+
+  const bins = new Uint16Array(numW * 16);
+  const sums = new Uint16Array(numW);
+  for (let w = 0; w < numW; w++) {
+    const base = w * 16;
+    const t0 = w * W;
+    const t1 = t0 + W;
+    let s = 0;
+    for (let t = t0; t < t1; t++) {
+      const tok = tokens[t];
+      const dist = tok >>> 16;
+      if (dist === 0) {
+        const v = raw[tokRawOff[t]];
+        const b =
+          v === 0 ? 0 : v <= 4 ? 1 : v <= 15 ? 2 : v <= 63 ? 3 : v <= 191 ? 4 : v <= 239 ? 5 : v < 255 ? 6 : 7;
+        bins[base + b]++;
+        s++;
+      } else {
+        const len = tok & 0xffff;
+        bins[base + (len <= 4 ? 8 : len <= 10 ? 9 : len <= 34 ? 10 : 11)]++;
+        bins[base + (dist === 1 ? 12 : dist <= 4 ? 13 : dist <= 4096 ? 14 : 15)]++;
+        s += 2;
+      }
+    }
+    sums[w] = s;
+  }
+
+  const div = new Float64Array(numW);
+  for (let w = 2; w <= numW - 2; w++) {
+    const l0 = (w - 2) * 16;
+    const l1 = (w - 1) * 16;
+    const r0 = w * 16;
+    const r1 = (w + 1) * 16;
+    const sumL = sums[w - 2] + sums[w - 1];
+    const sumR = sums[w] + sums[w + 1];
+    if (sumL === 0 || sumR === 0) continue;
+    let gain = xLog2x(sumL + sumR) - xLog2x(sumL) - xLog2x(sumR);
+    for (let c = 0; c < 16; c++) {
+      const lc = bins[l0 + c] + bins[l1 + c];
+      const rc = bins[r0 + c] + bins[r1 + c];
+      if (lc + rc > 0) {
+        gain += xLog2x(lc) + xLog2x(rc) - xLog2x(lc + rc);
+      }
+    }
+    div[w] = gain;
+  }
+
+  const cands: Array<{ w: number; g: number }> = [];
+  for (let w = 2; w <= numW - 2; w++) {
+    const g = div[w];
+    if (g > 16 && g > div[w - 1] && g >= div[w + 1]) {
+      cands.push({ w, g });
+    }
+  }
+  cands.sort((a, b) => b.g - a.g || a.w - b.w);
+
+  const chosen: number[] = [];
+  for (const item of cands) {
+    if (chosen.length >= maxPeaks) break;
+    const tokIdx = item.w * W;
+    let tooClose = false;
+    for (let j = 0; j < chosen.length; j++) {
+      if (Math.abs(chosen[j] - tokIdx) < 192) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (!tooClose) chosen.push(tokIdx);
+  }
+  return chosen;
+}
+
+function polishAndMergeSplitTokens(
+  raw: Uint8Array,
+  tokens: Uint32Array,
+  tokRawOff: Uint32Array,
+  splitTokens: number[],
+  deltas: readonly number[],
+): void {
+  if (splitTokens.length <= 2) return;
+  const litL = new Uint32Array(286);
+  const distL = new Uint32Array(30);
+  const litR = new Uint32Array(286);
+  const distR = new Uint32Array(30);
+
+  const addToken = (lf: Uint32Array, df: Uint32Array, t: number, delta: number) => {
+    const tok = tokens[t];
+    const dist = tok >>> 16;
+    if (dist === 0) {
+      lf[raw[tokRawOff[t]]] += delta;
+    } else {
+      lf[257 + LEN_CODE[tok & 0xffff]] += delta;
+      df[DIST_CODE[dist]] += delta;
+    }
+  };
+
+  for (let pass = 0; pass < 2; pass++) {
+    let anyMoved = false;
+    for (let m = 1; m < splitTokens.length - 1; m++) {
+      const leftStart = splitTokens[m - 1];
+      const rightEnd = splitTokens[m + 1];
+      let mid = splitTokens[m];
+      if (rightEnd - leftStart < 48) continue;
+
+      litL.fill(0);
+      distL.fill(0);
+      litR.fill(0);
+      distR.fill(0);
+      for (let t = leftStart; t < mid; t++) addToken(litL, distL, t, 1);
+      for (let t = mid; t < rightEnd; t++) addToken(litR, distR, t, 1);
+
+      let bestPairBits =
+        exactSliceBits(litL, distL, tokRawOff[mid] - tokRawOff[leftStart]) +
+        exactSliceBits(litR, distR, tokRawOff[rightEnd] - tokRawOff[mid]);
+
+      for (const delta of deltas) {
+        let improved = true;
+        while (improved) {
+          improved = false;
+          if (mid - delta >= leftStart + 24) {
+            for (let t = mid - delta; t < mid; t++) {
+              addToken(litL, distL, t, -1);
+              addToken(litR, distR, t, 1);
+            }
+            const newMid = mid - delta;
+            const candBits =
+              exactSliceBits(litL, distL, tokRawOff[newMid] - tokRawOff[leftStart]) +
+              exactSliceBits(litR, distR, tokRawOff[rightEnd] - tokRawOff[newMid]);
+            if (candBits < bestPairBits) {
+              bestPairBits = candBits;
+              mid = newMid;
+              improved = true;
+              anyMoved = true;
+              continue;
+            } else {
+              for (let t = newMid; t < mid; t++) {
+                addToken(litL, distL, t, 1);
+                addToken(litR, distR, t, -1);
+              }
+            }
+          }
+          if (mid + delta <= rightEnd - 24) {
+            for (let t = mid; t < mid + delta; t++) {
+              addToken(litL, distL, t, 1);
+              addToken(litR, distR, t, -1);
+            }
+            const newMid = mid + delta;
+            const candBits =
+              exactSliceBits(litL, distL, tokRawOff[newMid] - tokRawOff[leftStart]) +
+              exactSliceBits(litR, distR, tokRawOff[rightEnd] - tokRawOff[newMid]);
+            if (candBits < bestPairBits) {
+              bestPairBits = candBits;
+              mid = newMid;
+              improved = true;
+              anyMoved = true;
+            } else {
+              for (let t = mid; t < newMid; t++) {
+                addToken(litL, distL, t, -1);
+                addToken(litR, distR, t, 1);
+              }
+            }
+          }
+        }
+      }
+      splitTokens[m] = mid;
+    }
+    if (!anyMoved) break;
+  }
+
+  let mergedAny = true;
+  while (mergedAny && splitTokens.length > 2) {
+    mergedAny = false;
+    for (let m = 1; m < splitTokens.length - 1; m++) {
+      const ls = splitTokens[m - 1];
+      const mid = splitTokens[m];
+      const re = splitTokens[m + 1];
+      litL.fill(0);
+      distL.fill(0);
+      litR.fill(0);
+      distR.fill(0);
+      for (let t = ls; t < mid; t++) addToken(litL, distL, t, 1);
+      for (let t = mid; t < re; t++) addToken(litR, distR, t, 1);
+      const sepBits =
+        exactSliceBits(litL, distL, tokRawOff[mid] - tokRawOff[ls]) +
+        exactSliceBits(litR, distR, tokRawOff[re] - tokRawOff[mid]);
+      for (let s = 0; s < 286; s++) litL[s] += litR[s];
+      for (let d = 0; d < 30; d++) distL[d] += distR[d];
+      const combBits = exactSliceBits(litL, distL, tokRawOff[re] - tokRawOff[ls]);
+      if (combBits <= sepBits) {
+        splitTokens.splice(m, 1);
+        mergedAny = true;
+        break;
+      }
+    }
+  }
+
+  while (splitTokens.length - 1 > 64) {
+    let bestM = 1;
+    let bestSpan = 1e18;
+    for (let m = 1; m < splitTokens.length - 1; m++) {
+      const span = splitTokens[m + 1] - splitTokens[m - 1];
+      if (span < bestSpan) {
+        bestSpan = span;
+        bestM = m;
+      }
+    }
+    splitTokens.splice(bestM, 1);
+  }
+}
+
 export function splitBlocksOptimal(
   raw: Uint8Array,
   tokens: Uint32Array,
@@ -168,12 +389,7 @@ export function splitBlocksOptimal(
     return [{ tokenStart: 0, tokenEnd: tokCount, rawStart: 0, rawEnd: raw.length }];
   }
 
-  const uniformChunks = Math.max(48, maxChunks - Math.min(48, splitHintBytes.length));
-  const step = Math.max(256, Math.ceil(tokCount / uniformChunks));
   const candSet = new Set<number>([0, tokCount]);
-  for (let t = step; t < tokCount; t += step) {
-    candSet.add(t);
-  }
   if (splitHintBytes.length > 0) {
     let tIdx = 0;
     for (let h = 0; h < splitHintBytes.length; h++) {
@@ -182,12 +398,26 @@ export function splitBlocksOptimal(
       if (tIdx > 16 && tIdx < tokCount - 16) candSet.add(tIdx);
     }
   }
+
+  const jsdPeaks = detectTokenJsdPeaks(raw, tokens, tokRawOff, tokCount, 36);
+  for (let i = 0; i < jsdPeaks.length; i++) {
+    const p = jsdPeaks[i];
+    if (p > 16 && p < tokCount - 16) candSet.add(p);
+  }
+
+  const uniformChunks = Math.max(56, maxChunks);
+  const step = Math.max(192, Math.ceil(tokCount / uniformChunks));
+  for (let t = step; t < tokCount; t += step) {
+    candSet.add(t);
+  }
+
   const chunkEnds = [...candSet].sort((a, b) => a - b);
   const K = chunkEnds.length - 1;
 
   const prefLit = new Uint32Array((K + 1) * 286);
   const prefDist = new Uint32Array((K + 1) * 30);
   const prefExtra = new Float64Array(K + 1);
+  const prefFixed = new Float64Array(K + 1);
 
   for (let k = 0; k < K; k++) {
     const pLitPrev = k * 286;
@@ -197,6 +427,7 @@ export function splitBlocksOptimal(
     prefLit.set(prefLit.subarray(pLitPrev, pLitPrev + 286), pLitCur);
     prefDist.set(prefDist.subarray(pDistPrev, pDistPrev + 30), pDistCur);
     let extra = prefExtra[k];
+    let fixB = prefFixed[k];
 
     const tStart = chunkEnds[k];
     const tEnd = chunkEnds[k + 1];
@@ -204,28 +435,35 @@ export function splitBlocksOptimal(
       const tok = tokens[t];
       const dist = tok >>> 16;
       if (dist === 0) {
-        prefLit[pLitCur + raw[tokRawOff[t]]]++;
+        const lit = raw[tokRawOff[t]];
+        prefLit[pLitCur + lit]++;
+        fixB += FIXED_LIT_LEN_LENGTHS[lit];
       } else {
         const len = tok & 0xffff;
         const lc = LEN_CODE[len];
         const dc = DIST_CODE[dist];
         prefLit[pLitCur + 257 + lc]++;
         prefDist[pDistCur + dc]++;
-        extra += LEN_EXTRA[lc] + DIST_EXTRA[dc];
+        const ex = LEN_EXTRA[lc] + DIST_EXTRA[dc];
+        extra += ex;
+        fixB += FIXED_LIT_LEN_LENGTHS[257 + lc] + 5 + ex;
       }
     }
     prefExtra[k + 1] = extra;
+    prefFixed[k + 1] = fixB;
   }
 
+  const TOP_BEAM = 18;
   const estDp = new Float64Array(K + 1);
   const topPreds: number[][] = Array.from({ length: K + 1 }, () => []);
-  const topA = new Int32Array(4);
-  const topS = new Float64Array(4);
+  const topA = new Int32Array(TOP_BEAM);
+  const topS = new Float64Array(TOP_BEAM);
 
   for (let b = 1; b <= K; b++) {
     let topLen = 0;
     const bLit = b * 286;
     const bDist = b * 30;
+    const bRawEnd = tokRawOff[chunkEnds[b]];
     let bestEst = 1e18;
 
     for (let a = 0; a < b; a++) {
@@ -258,10 +496,15 @@ export function splitBlocksOptimal(
       if (sumDist > 0) entDist += xLog2x(sumDist);
 
       const headerEst = 68 + activeSyms * 3.15;
-      const totalEst = estDp[a] + headerEst + entLit + entDist + (prefExtra[b] - prefExtra[a]);
+      const dynEst = headerEst + entLit + entDist + (prefExtra[b] - prefExtra[a]);
+      const fixEst = 10 + (prefFixed[b] - prefFixed[a]);
+      const rawSpan = bRawEnd - tokRawOff[chunkEnds[a]];
+      const storedEst = 39 + rawSpan * 8 + (Math.max(1, Math.ceil(rawSpan / 65535)) - 1) * 40;
+      const blkEst = dynEst < fixEst ? (dynEst < storedEst ? dynEst : storedEst) : (fixEst < storedEst ? fixEst : storedEst);
+      const totalEst = estDp[a] + blkEst;
       if (totalEst < bestEst) bestEst = totalEst;
 
-      if (topLen < 4) {
+      if (topLen < TOP_BEAM) {
         let pos = topLen++;
         while (pos > 0 && totalEst < topS[pos - 1]) {
           topS[pos] = topS[pos - 1];
@@ -270,8 +513,8 @@ export function splitBlocksOptimal(
         }
         topS[pos] = totalEst;
         topA[pos] = a;
-      } else if (totalEst < topS[3]) {
-        let pos = 3;
+      } else if (totalEst < topS[TOP_BEAM - 1]) {
+        let pos = TOP_BEAM - 1;
         while (pos > 0 && totalEst < topS[pos - 1]) {
           topS[pos] = topS[pos - 1];
           topA[pos] = topA[pos - 1];
@@ -327,138 +570,7 @@ export function splitBlocksOptimal(
   splitTokens.push(0);
   splitTokens.reverse();
 
-  if (splitTokens.length > 2) {
-    const litL = new Uint32Array(286);
-    const distL = new Uint32Array(30);
-    const litR = new Uint32Array(286);
-    const distR = new Uint32Array(30);
-
-    const addToken = (lf: Uint32Array, df: Uint32Array, t: number, delta: number) => {
-      const tok = tokens[t];
-      const dist = tok >>> 16;
-      if (dist === 0) {
-        lf[raw[tokRawOff[t]]] += delta;
-      } else {
-        lf[257 + LEN_CODE[tok & 0xffff]] += delta;
-        df[DIST_CODE[dist]] += delta;
-      }
-    };
-
-    for (let pass = 0; pass < 2; pass++) {
-      let anyMoved = false;
-      for (let m = 1; m < splitTokens.length - 1; m++) {
-        const leftStart = splitTokens[m - 1];
-        const rightEnd = splitTokens[m + 1];
-        let mid = splitTokens[m];
-        if (rightEnd - leftStart < 64) continue;
-
-        litL.fill(0);
-        distL.fill(0);
-        litR.fill(0);
-        distR.fill(0);
-        for (let t = leftStart; t < mid; t++) addToken(litL, distL, t, 1);
-        for (let t = mid; t < rightEnd; t++) addToken(litR, distR, t, 1);
-
-        let bestPairBits =
-          exactSliceBits(litL, distL, tokRawOff[mid] - tokRawOff[leftStart]) +
-          exactSliceBits(litR, distR, tokRawOff[rightEnd] - tokRawOff[mid]);
-
-        for (const delta of [128, 32, 8, 2, 1]) {
-          let improved = true;
-          while (improved) {
-            improved = false;
-            if (mid - delta >= leftStart + 32) {
-              for (let t = mid - delta; t < mid; t++) {
-                addToken(litL, distL, t, -1);
-                addToken(litR, distR, t, 1);
-              }
-              const newMid = mid - delta;
-              const candBits =
-                exactSliceBits(litL, distL, tokRawOff[newMid] - tokRawOff[leftStart]) +
-                exactSliceBits(litR, distR, tokRawOff[rightEnd] - tokRawOff[newMid]);
-              if (candBits < bestPairBits) {
-                bestPairBits = candBits;
-                mid = newMid;
-                improved = true;
-                anyMoved = true;
-                continue;
-              } else {
-                for (let t = newMid; t < mid; t++) {
-                  addToken(litL, distL, t, 1);
-                  addToken(litR, distR, t, -1);
-                }
-              }
-            }
-            if (mid + delta <= rightEnd - 32) {
-              for (let t = mid; t < mid + delta; t++) {
-                addToken(litL, distL, t, 1);
-                addToken(litR, distR, t, -1);
-              }
-              const newMid = mid + delta;
-              const candBits =
-                exactSliceBits(litL, distL, tokRawOff[newMid] - tokRawOff[leftStart]) +
-                exactSliceBits(litR, distR, tokRawOff[rightEnd] - tokRawOff[newMid]);
-              if (candBits < bestPairBits) {
-                bestPairBits = candBits;
-                mid = newMid;
-                improved = true;
-                anyMoved = true;
-              } else {
-                for (let t = mid; t < newMid; t++) {
-                  addToken(litL, distL, t, -1);
-                  addToken(litR, distR, t, 1);
-                }
-              }
-            }
-          }
-        }
-        splitTokens[m] = mid;
-      }
-      if (!anyMoved) break;
-    }
-
-    // Exact Adjacent-Block Merge Pass
-    let mergedAny = true;
-    while (mergedAny && splitTokens.length > 2) {
-      mergedAny = false;
-      for (let m = 1; m < splitTokens.length - 1; m++) {
-        const ls = splitTokens[m - 1];
-        const mid = splitTokens[m];
-        const re = splitTokens[m + 1];
-        litL.fill(0);
-        distL.fill(0);
-        litR.fill(0);
-        distR.fill(0);
-        for (let t = ls; t < mid; t++) addToken(litL, distL, t, 1);
-        for (let t = mid; t < re; t++) addToken(litR, distR, t, 1);
-        const sepBits =
-          exactSliceBits(litL, distL, tokRawOff[mid] - tokRawOff[ls]) +
-          exactSliceBits(litR, distR, tokRawOff[re] - tokRawOff[mid]);
-        for (let s = 0; s < 286; s++) litL[s] += litR[s];
-        for (let d = 0; d < 30; d++) distL[d] += distR[d];
-        const combBits = exactSliceBits(litL, distL, tokRawOff[re] - tokRawOff[ls]);
-        if (combBits <= sepBits) {
-          splitTokens.splice(m, 1);
-          mergedAny = true;
-          break;
-        }
-      }
-    }
-  }
-
-  // Enforce <= 64 blocks for COST_TABLES_BASE by merging smallest adjacent pair
-  while (splitTokens.length - 1 > 64) {
-    let bestM = 1;
-    let bestSpan = 1e18;
-    for (let m = 1; m < splitTokens.length - 1; m++) {
-      const span = splitTokens[m + 1] - splitTokens[m - 1];
-      if (span < bestSpan) {
-        bestSpan = span;
-        bestM = m;
-      }
-    }
-    splitTokens.splice(bestM, 1);
-  }
+  polishAndMergeSplitTokens(raw, tokens, tokRawOff, splitTokens, [128, 32, 8, 2, 1]);
 
   const slices: LzBlockSlice[] = [];
   for (let m = 0; m < splitTokens.length - 1; m++) {
@@ -623,7 +735,172 @@ function refineBlocksRecursive(
 
   out.push(...queue);
   out.sort((a, b) => a.tokenStart - b.tokenStart);
+
+  if (out.length > 1) {
+    const splitToks = [out[0].tokenStart];
+    for (let i = 0; i < out.length; i++) splitToks.push(out[i].tokenEnd);
+    polishAndMergeSplitTokens(raw, tokens, tokRawOff, splitToks, [32, 8, 2, 1]);
+    const polished: LzBlockSlice[] = [];
+    for (let m = 0; m < splitToks.length - 1; m++) {
+      const ts = splitToks[m];
+      const te = splitToks[m + 1];
+      if (te > ts) {
+        polished.push({
+          tokenStart: ts,
+          tokenEnd: te,
+          rawStart: tokRawOff[ts],
+          rawEnd: tokRawOff[te],
+        });
+      }
+    }
+    return polished;
+  }
   return out;
+}
+
+function collapseBlockRunStrides(
+  raw: Uint8Array,
+  tokens: Uint32Array,
+  tokRawOff: Uint32Array,
+  blocks: LzBlockSlice[],
+  bpp: number,
+): void {
+  if (bpp <= 1) return;
+  const lf = new Uint32Array(286);
+  const df = new Uint32Array(30);
+  const dfCand = new Uint32Array(30);
+  const dcBpp = DIST_CODE[bpp];
+
+  for (let b = 0; b < blocks.length; b++) {
+    const bk = blocks[b];
+    const rawLen = bk.rawEnd - bk.rawStart;
+    lf.fill(0);
+    df.fill(0);
+    let d1Cnt = 0;
+    let dbppCnt = 0;
+    for (let t = bk.tokenStart; t < bk.tokenEnd; t++) {
+      const c = tokens[t];
+      const d = c >>> 16;
+      if (d === 0) {
+        lf[raw[tokRawOff[t]]]++;
+      } else {
+        lf[257 + LEN_CODE[c & 0xffff]]++;
+        df[DIST_CODE[d]]++;
+        if (d === 1) d1Cnt++;
+        else if (d === bpp) dbppCnt++;
+      }
+    }
+    if (d1Cnt === 0 && dbppCnt === 0) continue;
+
+    const baseBits = exactSliceBits(lf, df, rawLen);
+
+    // Direction A: collapse valid d=1 -> d=bpp
+    let movedToBpp = 0;
+    if (d1Cnt > 0 && dbppCnt > 0) {
+      for (let t = bk.tokenStart; t < bk.tokenEnd; t++) {
+        const c = tokens[t];
+        if ((c >>> 16) === 1) {
+          const len = c & 0xffff;
+          const pos = tokRawOff[t];
+          if (pos >= bpp) {
+            let ok = true;
+            for (let j = 0; j < len; j++) {
+              if (raw[pos - bpp + j] !== raw[pos + j]) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) movedToBpp++;
+          }
+        }
+      }
+    }
+
+    // Direction B: collapse valid d=bpp -> d=1
+    let movedTo1 = 0;
+    if (dbppCnt > 0 && d1Cnt > 0) {
+      for (let t = bk.tokenStart; t < bk.tokenEnd; t++) {
+        const c = tokens[t];
+        if ((c >>> 16) === bpp) {
+          const len = c & 0xffff;
+          const pos = tokRawOff[t];
+          if (pos >= 1) {
+            let ok = true;
+            for (let j = 0; j < len; j++) {
+              if (raw[pos - 1 + j] !== raw[pos + j]) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) movedTo1++;
+          }
+        }
+      }
+    }
+
+    let bestDir = 0;
+    let bestBits = baseBits;
+
+    if (movedToBpp > 0) {
+      dfCand.set(df);
+      dfCand[0] -= movedToBpp;
+      dfCand[dcBpp] += movedToBpp;
+      const bitsA = exactSliceBits(lf, dfCand, rawLen);
+      if (bitsA < bestBits || (bitsA === bestBits && dbppCnt >= d1Cnt)) {
+        bestBits = bitsA;
+        bestDir = 1;
+      }
+    }
+
+    if (movedTo1 > 0) {
+      dfCand.set(df);
+      dfCand[dcBpp] -= movedTo1;
+      dfCand[0] += movedTo1;
+      const bitsB = exactSliceBits(lf, dfCand, rawLen);
+      if (bitsB < bestBits || (bitsB === bestBits && bestDir === 0 && d1Cnt > dbppCnt)) {
+        bestBits = bitsB;
+        bestDir = 2;
+      }
+    }
+
+    if (bestDir === 1) {
+      for (let t = bk.tokenStart; t < bk.tokenEnd; t++) {
+        const c = tokens[t];
+        if ((c >>> 16) === 1) {
+          const len = c & 0xffff;
+          const pos = tokRawOff[t];
+          if (pos >= bpp) {
+            let ok = true;
+            for (let j = 0; j < len; j++) {
+              if (raw[pos - bpp + j] !== raw[pos + j]) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) tokens[t] = (bpp << 16) | len;
+          }
+        }
+      }
+    } else if (bestDir === 2) {
+      for (let t = bk.tokenStart; t < bk.tokenEnd; t++) {
+        const c = tokens[t];
+        if ((c >>> 16) === bpp) {
+          const len = c & 0xffff;
+          const pos = tokRawOff[t];
+          if (pos >= 1) {
+            let ok = true;
+            for (let j = 0; j < len; j++) {
+              if (raw[pos - 1 + j] !== raw[pos + j]) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) tokens[t] = (1 << 16) | len;
+          }
+        }
+      }
+    }
+  }
 }
 
 function concentrateDistancesInWasm(
@@ -635,8 +912,14 @@ function concentrateDistancesInWasm(
   tokCount: number,
   blocks: LzBlockSlice[],
   rowLen: number,
+  bpp: number,
   maxPasses: number,
 ): void {
+  const backup = tokens.slice(0, tokCount);
+  const beforeBytes = measureZlibExactBytes(raw, tokens, blocks);
+
+  collapseBlockRunStrides(raw, tokens, tokRawOff, blocks, bpp);
+
   const wasmToks = k.u32.subarray(TOKENS_BASE >> 2, (TOKENS_BASE >> 2) + tokCount);
   const wasmOffs = k.u32.subarray(TOK_OFF_BASE >> 2, (TOK_OFF_BASE >> 2) + tokCount + 1);
   if (tokens.byteOffset !== TOKENS_BASE) wasmToks.set(tokens.subarray(0, tokCount));
@@ -699,6 +982,9 @@ function concentrateDistancesInWasm(
   if (tokens.byteOffset !== TOKENS_BASE) {
     tokens.subarray(0, tokCount).set(wasmToks);
   }
+  if (measureZlibExactBytes(raw, tokens, blocks) > beforeBytes) {
+    tokens.subarray(0, tokCount).set(backup);
+  }
 }
 
 export interface DeflateOptions {
@@ -710,6 +996,8 @@ export interface DeflateOptions {
   postSplitReparse?: boolean;
   splitHintBytes?: readonly number[];
   rowLen?: number;
+  bpp?: number;
+  isPhoto?: boolean;
   fastScreenOnly?: boolean;
 }
 
@@ -723,27 +1011,69 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   const postSplitReparse = opts.postSplitReparse ?? true;
   const splitHintBytes = opts.splitHintBytes ?? [];
   const rowLen = opts.rowLen ?? 0;
+  const bpp = opts.bpp ?? (rowLen > 1 ? Math.max(1, Math.round((rowLen - 1) / 1280)) : 1);
+  const isPhoto = opts.isPhoto ?? false;
 
   const rawView = k.u8.subarray(RAW_BASE, RAW_BASE + n);
 
-  // 1. Precompute Alias-Free 64K-Ring 256K-BT3 + HEAD4 + rowLen Pareto Matches & Zero-Clog-Free PREV3/PREV4 Chains ONCE!
+  // 1. Precompute Alias-Free 64K-Ring 256K-BT3 + HEAD4 + Dual-Stride + rowLen Pareto Matches & PREV3/PREV4 Chains ONCE!
   k.i32[ROW_LEN_PARAM_BASE >> 2] = rowLen;
+  k.i32[BPP_PARAM_BASE >> 2] = bpp;
   k.findAllMatches(n, btSteps, runSteps);
-  k.buildDistanceChains(n);
+  if (!opts.fastScreenOnly) {
+    k.buildDistanceChains(n);
+  }
 
-  let bestByteLen = 1e18;
-  let bestBlocks: LzBlockSlice[] | null = null;
-  let bestTokensSnapshot: Uint32Array | null = null;
-  let bestTokRawOffSnapshot: Uint32Array | null = null;
-  let bestTokCount = 0;
+  interface StreamCand {
+    fastB: number;
+    cnt: number;
+    blks: LzBlockSlice[];
+    toks: Uint32Array;
+  }
+  const topCands: StreamCand[] = [];
+
+  const recordCandidate = (toks: Uint32Array, cnt: number, blks: LzBlockSlice[], _checkExact = false) => {
+    const fastB = measureZlibExactBytes(rawView, toks, blks, false);
+    for (let i = 0; i < topCands.length; i++) {
+      if (topCands[i].fastB === fastB && topCands[i].cnt === cnt && topCands[i].blks.length === blks.length) {
+        return;
+      }
+    }
+    if (topCands.length < 6 || fastB < topCands[topCands.length - 1].fastB) {
+      topCands.push({ fastB, cnt, blks, toks: toks.slice(0, cnt) });
+      topCands.sort((a, b) => a.fastB - b.fastB);
+      if (topCands.length > 6) topCands.pop();
+    }
+  };
 
   const blkLit = new Uint32Array(286);
   const blkDist = new Uint32Array(30);
 
+  interface BasinSeed {
+    blocks: LzBlockSlice[];
+    tokens: Uint32Array;
+    rawOff: Uint32Array;
+    count: number;
+    fastBytes: number;
+  }
+  const basinSeeds: BasinSeed[] = [];
   const basinsToRun = seedMode === 'fixed' ? [0] : seedMode === 'chunked' ? [1] : [0, 1];
+
+  const pushSplitSeed = (tokSrc: Uint32Array, offSrc: Uint32Array, count: number) => {
+    const splitChunks = count > 36000 ? 96 : 72;
+    const tokCopy = tokSrc.slice(0, count);
+    const offCopy = offSrc.slice(0, count + 1);
+    let blocks = splitBlocksOptimal(rawView, tokCopy, offCopy, count, splitHintBytes, splitChunks);
+    blocks = refineBlocksRecursive(rawView, tokCopy, offCopy, blocks);
+    concentrateDistancesInWasm(k, rawView, n, tokCopy, offCopy, count, blocks, rowLen, bpp, 2);
+    const fastBytes = measureZlibExactBytes(rawView, tokCopy, blocks, false);
+    recordCandidate(tokCopy, count, blocks, true);
+    basinSeeds.push({ blocks, tokens: tokCopy, rawOff: offCopy, count, fastBytes });
+  };
 
   for (const basin of basinsToRun) {
     let parsed: ParsedTokens | null = null;
+    let smoothedSnap: { tokens: Uint32Array; rawOff: Uint32Array; count: number } | null = null;
 
     if (basin === 0) {
       k.i32[BLOCK_STARTS_BASE >> 2] = 0;
@@ -751,7 +1081,33 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       for (let it = 0; it < basinIters; it++) {
         k.optimalParseBackward(n, 1);
         parsed = extractTokensWasm(k, n);
+        if (it === 1 && basinIters >= 3 && !opts.fastScreenOnly) {
+          smoothedSnap = {
+            tokens: parsed.tokens.slice(0, parsed.count),
+            rawOff: parsed.tokRawOff.slice(0, parsed.count + 1),
+            count: parsed.count,
+          };
+        }
         if (it < basinIters - 1) {
+          collapseBlockRunStrides(
+            rawView,
+            parsed.tokens,
+            parsed.tokRawOff,
+            [{ tokenStart: 0, tokenEnd: parsed.count, rawStart: 0, rawEnd: n }],
+            bpp,
+          );
+          parsed.litFreq.fill(0);
+          parsed.distFreq.fill(0);
+          for (let t = 0; t < parsed.count; t++) {
+            const tk = parsed.tokens[t];
+            const d = tk >>> 16;
+            if (d === 0) parsed.litFreq[rawView[parsed.tokRawOff[t]]]++;
+            else {
+              parsed.litFreq[257 + LEN_CODE[tk & 0xffff]]++;
+              parsed.distFreq[DIST_CODE[d]]++;
+            }
+          }
+          parsed.litFreq[256] = 1;
           if (it === 0) setEntropyCostTable(k.i32, 0, parsed.litFreq, parsed.distFreq, 0.35);
           else setExactHuffmanCostTable(k.i32, 0, parsed.litFreq, parsed.distFreq);
         }
@@ -802,166 +1158,166 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     const p = parsed!;
     if (opts.fastScreenOnly) {
       const blocks = splitBlocksOptimal(rawView, p.tokens, p.tokRawOff, p.count, splitHintBytes, 48);
-      return new Uint8Array(measureZlibExactBytes(rawView, p.tokens, blocks));
+      collapseBlockRunStrides(rawView, p.tokens, p.tokRawOff, blocks, bpp);
+      return new Uint8Array(measureZlibExactBytes(rawView, p.tokens, blocks, false));
     }
-    const splitChunks = p.count > 36000 ? 96 : 64;
-    let blocks = splitBlocksOptimal(rawView, p.tokens, p.tokRawOff, p.count, splitHintBytes, splitChunks);
-    blocks = refineBlocksRecursive(rawView, p.tokens, p.tokRawOff, blocks);
-    concentrateDistancesInWasm(k, rawView, n, p.tokens, p.tokRawOff, p.count, blocks, rowLen, 2);
-    const candBytes = measureZlibExactBytes(rawView, p.tokens, blocks);
-
-    if (candBytes < bestByteLen) {
-      bestByteLen = candBytes;
-      bestBlocks = blocks;
-      bestTokCount = p.count;
-      bestTokensSnapshot = p.tokens.slice(0, p.count);
-      bestTokRawOffSnapshot = p.tokRawOff.slice(0, p.count + 1);
+    pushSplitSeed(p.tokens, p.tokRawOff, p.count);
+    if (smoothedSnap !== null) {
+      pushSplitSeed(smoothedSnap.tokens, smoothedSnap.rawOff, smoothedSnap.count);
     }
   }
 
-  // Joint Multi-Block Global-Window Exact-258 Re-Parsing + Block Boundary Re-Optimization + WASM Distance Concentration
-  let curBlocks = bestBlocks!;
-  let curTokens = bestTokensSnapshot!;
-  let curRawOff = bestTokRawOffSnapshot!;
-  let curCount = bestTokCount;
+  basinSeeds.sort((a, b) => a.fastBytes - b.fastBytes);
 
-  for (let round = 0; round < multiBlockIters; round++) {
-    const M = curBlocks.length;
-    for (let m = 0; m < M; m++) {
-      const blk = curBlocks[m];
-      k.i32[(BLOCK_STARTS_BASE >> 2) + m] = blk.rawStart;
-      blkLit.fill(0);
-      blkDist.fill(0);
-      for (let t = blk.tokenStart; t < blk.tokenEnd; t++) {
-        const tok = curTokens[t];
-        const dist = tok >>> 16;
-        if (dist === 0) {
-          blkLit[rawView[curRawOff[t]]]++;
+  const refineBasin = (seed: BasinSeed, iters: number) => {
+    let curBlocks = seed.blocks;
+    let curTokens = seed.tokens;
+    let curRawOff = seed.rawOff;
+    let curCount = seed.count;
+    let basinBestFast = seed.fastBytes;
+    let basinBestBlocks = seed.blocks;
+    let basinBestTokens = seed.tokens;
+    let basinBestOff = seed.rawOff;
+    let basinBestCount = seed.count;
+
+    const runOneParse = (
+      blks: LzBlockSlice[],
+      toks: Uint32Array,
+      offs: Uint32Array,
+      smoothAlpha: number,
+      distPasses = 2,
+    ) => {
+      const M = blks.length;
+      for (let m = 0; m < M; m++) {
+        const blk = blks[m];
+        k.i32[(BLOCK_STARTS_BASE >> 2) + m] = blk.rawStart;
+        blkLit.fill(0);
+        blkDist.fill(0);
+        for (let t = blk.tokenStart; t < blk.tokenEnd; t++) {
+          const tok = toks[t];
+          const dist = tok >>> 16;
+          if (dist === 0) blkLit[rawView[offs[t]]]++;
+          else {
+            blkLit[257 + LEN_CODE[tok & 0xffff]]++;
+            blkDist[DIST_CODE[dist]]++;
+          }
+        }
+        if (smoothAlpha > 0) setEntropyCostTable(k.i32, m, blkLit, blkDist, smoothAlpha);
+        else setExactHuffmanCostTable(k.i32, m, blkLit, blkDist);
+      }
+      k.optimalParseBackward(n, M);
+      const reparsed = extractTokensWasm(k, n);
+      const snapped: LzBlockSlice[] = [];
+      let tIdx = 0;
+      for (let m = 0; m < M; m++) {
+        const ts = tIdx;
+        const targetEnd = m === M - 1 ? n : blks[m].rawEnd;
+        while (tIdx < reparsed.count && reparsed.tokRawOff[tIdx] < targetEnd) tIdx++;
+        if (tIdx > ts) {
+          snapped.push({
+            tokenStart: ts,
+            tokenEnd: tIdx,
+            rawStart: reparsed.tokRawOff[ts],
+            rawEnd: reparsed.tokRawOff[tIdx],
+          });
+        }
+      }
+      const rToks = reparsed.tokens.slice(0, reparsed.count);
+      const rOffs = reparsed.tokRawOff.slice(0, reparsed.count + 1);
+      if (snapped.length > 0) {
+        if (distPasses > 0) {
+          concentrateDistancesInWasm(k, rawView, n, rToks, rOffs, reparsed.count, snapped, rowLen, bpp, distPasses);
         } else {
-          blkLit[257 + LEN_CODE[tok & 0xffff]]++;
-          blkDist[DIST_CODE[dist]]++;
+          collapseBlockRunStrides(rawView, rToks, rOffs, snapped, bpp);
         }
       }
-      if (round === 0 && multiBlockIters >= 3) {
-        setEntropyCostTable(k.i32, m, blkLit, blkDist, 0.25);
-      } else {
-        setExactHuffmanCostTable(k.i32, m, blkLit, blkDist);
-      }
-    }
+      return { snapped, rToks, rOffs, rCount: reparsed.count };
+    };
 
-    k.optimalParseBackward(n, M);
-    const reparsed = extractTokensWasm(k, n);
-
-    const snapped: LzBlockSlice[] = [];
-    let tIdx = 0;
-    for (let m = 0; m < M; m++) {
-      const ts = tIdx;
-      const targetEnd = m === M - 1 ? n : curBlocks[m].rawEnd;
-      while (tIdx < reparsed.count && reparsed.tokRawOff[tIdx] < targetEnd) tIdx++;
-      if (tIdx > ts) {
-        snapped.push({
-          tokenStart: ts,
-          tokenEnd: tIdx,
-          rawStart: reparsed.tokRawOff[ts],
-          rawEnd: reparsed.tokRawOff[tIdx],
-        });
-      }
-    }
-
-    if (snapped.length > 0) {
-      concentrateDistancesInWasm(k, rawView, n, reparsed.tokens, reparsed.tokRawOff, reparsed.count, snapped, rowLen, 2);
-      const snapBytes = measureZlibExactBytes(rawView, reparsed.tokens, snapped);
-      if (snapBytes <= bestByteLen || round === 0) {
-        if (snapBytes < bestByteLen) {
-          bestByteLen = snapBytes;
-          bestBlocks = snapped;
-          bestTokCount = reparsed.count;
-          bestTokensSnapshot = reparsed.tokens.slice(0, reparsed.count);
-          bestTokRawOffSnapshot = reparsed.tokRawOff.slice(0, reparsed.count + 1);
-        }
-        curBlocks = snapped;
-        curCount = reparsed.count;
-        curTokens = reparsed.tokens.slice(0, reparsed.count);
-        curRawOff = reparsed.tokRawOff.slice(0, reparsed.count + 1);
-      }
-    }
-
-    if (round === multiBlockIters - 1) {
-      const baseToks = bestTokensSnapshot!;
-      const baseOff = bestTokRawOffSnapshot!;
-      const baseCnt = bestTokCount;
-      let reSplitBlocks = splitBlocksOptimal(rawView, baseToks, baseOff, baseCnt, splitHintBytes, baseCnt > 36000 ? 96 : 64);
-      reSplitBlocks = refineBlocksRecursive(rawView, baseToks, baseOff, reSplitBlocks);
-      const splitCopy = baseToks.slice(0, baseCnt);
-      concentrateDistancesInWasm(k, rawView, n, splitCopy, baseOff, baseCnt, reSplitBlocks, rowLen, 3);
-      const candBytes = measureZlibExactBytes(rawView, splitCopy, reSplitBlocks);
-      if (candBytes <= bestByteLen) {
-        if (candBytes < bestByteLen) {
-          bestByteLen = candBytes;
-          bestBlocks = reSplitBlocks;
-          bestTokCount = baseCnt;
-          bestTokensSnapshot = splitCopy;
-        }
-        curBlocks = reSplitBlocks;
-        const F = curBlocks.length;
-        if (postSplitReparse && F > 1) {
-          for (let m = 0; m < F; m++) {
-            const blk = curBlocks[m];
-            k.i32[(BLOCK_STARTS_BASE >> 2) + m] = blk.rawStart;
-            blkLit.fill(0);
-            blkDist.fill(0);
-            for (let t = blk.tokenStart; t < blk.tokenEnd; t++) {
-              const tok = splitCopy[t];
-              const dist = tok >>> 16;
-              if (dist === 0) blkLit[rawView[baseOff[t]]]++;
-              else {
-                blkLit[257 + LEN_CODE[tok & 0xffff]]++;
-                blkDist[DIST_CODE[dist]]++;
-              }
-            }
-            setExactHuffmanCostTable(k.i32, m, blkLit, blkDist);
-          }
-          k.optimalParseBackward(n, F);
-          const aligned = extractTokensWasm(k, n);
-          const finSnapped: LzBlockSlice[] = [];
-          let ftIdx = 0;
-          for (let m = 0; m < F; m++) {
-            const fts = ftIdx;
-            const fEnd = m === F - 1 ? n : curBlocks[m].rawEnd;
-            while (ftIdx < aligned.count && aligned.tokRawOff[ftIdx] < fEnd) ftIdx++;
-            if (ftIdx > fts) {
-              finSnapped.push({
-                tokenStart: fts,
-                tokenEnd: ftIdx,
-                rawStart: aligned.tokRawOff[fts],
-                rawEnd: aligned.tokRawOff[ftIdx],
-              });
-            }
-          }
-          if (finSnapped.length > 0) {
-            concentrateDistancesInWasm(k, rawView, n, aligned.tokens, aligned.tokRawOff, aligned.count, finSnapped, rowLen, 2);
-            const finBytes = measureZlibExactBytes(rawView, aligned.tokens, finSnapped);
-            if (finBytes < bestByteLen) {
-              bestByteLen = finBytes;
-              bestBlocks = finSnapped;
-              bestTokCount = aligned.count;
-              bestTokensSnapshot = aligned.tokens.slice(0, aligned.count);
+    for (let round = 0; round < iters; round++) {
+      const useSmooth = round === 0 && iters >= 3 && (isPhoto || bpp < 4);
+      let res = runOneParse(curBlocks, curTokens, curRawOff, useSmooth ? 0.25 : 0, round === iters - 1 ? 2 : 1);
+      if (res.snapped.length > 0) {
+        let snapFast = measureZlibExactBytes(rawView, res.rToks, res.snapped, false);
+        if (useSmooth && !isPhoto && snapFast > basinBestFast + 24) {
+          const exactRes = runOneParse(curBlocks, curTokens, curRawOff, 0);
+          if (exactRes.snapped.length > 0) {
+            const exactFast = measureZlibExactBytes(rawView, exactRes.rToks, exactRes.snapped, false);
+            if (exactFast < snapFast) {
+              res = exactRes;
+              snapFast = exactFast;
             }
           }
         }
-      } else {
-        // Ensure even if reSplit didn't beat bestBlocks, bestBlocks gets full 3-pass WASM distance concentration!
-        const bestCopy = baseToks.slice(0, baseCnt);
-        concentrateDistancesInWasm(k, rawView, n, bestCopy, baseOff, baseCnt, bestBlocks!, rowLen, 3);
-        const concBytes = measureZlibExactBytes(rawView, bestCopy, bestBlocks!);
-        if (concBytes < bestByteLen) {
-          bestByteLen = concBytes;
-          bestTokCount = baseCnt;
-          bestTokensSnapshot = bestCopy;
+        recordCandidate(res.rToks, res.rCount, res.snapped, round === iters - 1);
+        if (snapFast <= basinBestFast) {
+          basinBestFast = snapFast;
+          basinBestBlocks = res.snapped;
+          basinBestTokens = res.rToks;
+          basinBestOff = res.rOffs;
+          basinBestCount = res.rCount;
+        }
+        if (snapFast <= basinBestFast + (useSmooth ? 160 : 16)) {
+          curBlocks = res.snapped;
+          curTokens = res.rToks;
+          curRawOff = res.rOffs;
+          curCount = res.rCount;
         }
       }
+
+      if (round === iters - 1) {
+        let reSplitBlocks = splitBlocksOptimal(
+          rawView,
+          basinBestTokens,
+          basinBestOff,
+          basinBestCount,
+          splitHintBytes,
+          basinBestCount > 36000 ? 96 : 72,
+        );
+        reSplitBlocks = refineBlocksRecursive(rawView, basinBestTokens, basinBestOff, reSplitBlocks);
+        const splitCopy = basinBestTokens.slice(0, basinBestCount);
+        concentrateDistancesInWasm(k, rawView, n, splitCopy, basinBestOff, basinBestCount, reSplitBlocks, rowLen, bpp, 3);
+        const candFast = measureZlibExactBytes(rawView, splitCopy, reSplitBlocks, false);
+        recordCandidate(splitCopy, basinBestCount, reSplitBlocks, true);
+
+        if (candFast <= basinBestFast + 8) {
+          const F = reSplitBlocks.length;
+          if (postSplitReparse && F > 1) {
+            const fin = runOneParse(reSplitBlocks, splitCopy, basinBestOff, 0, 2);
+            if (fin.snapped.length > 0) {
+              recordCandidate(fin.rToks, fin.rCount, fin.snapped, true);
+            }
+          }
+        }
+        const bestCopy = basinBestTokens.slice(0, basinBestCount);
+        concentrateDistancesInWasm(k, rawView, n, bestCopy, basinBestOff, basinBestCount, basinBestBlocks, rowLen, bpp, 2);
+        recordCandidate(bestCopy, basinBestCount, basinBestBlocks, true);
+      }
+    }
+  };
+
+  if (multiBlockIters > 0 && basinSeeds.length > 0) {
+    refineBasin(basinSeeds[0], multiBlockIters);
+    if (
+      seedMode === 'both' &&
+      basinSeeds.length > 1 &&
+      basinSeeds[1].fastBytes <= basinSeeds[0].fastBytes * 1.0025 + 32
+    ) {
+      refineBasin(basinSeeds[1], Math.max(2, multiBlockIters - 1));
     }
   }
 
-  return encodeZlibFromBlocks(rawView, bestTokensSnapshot!, bestTokCount, bestBlocks!);
+  let bestIdx = 0;
+  let bestExact = measureZlibExactBytes(rawView, topCands[0].toks, topCands[0].blks, true);
+  for (let i = 1; i < topCands.length; i++) {
+    if (topCands[i].fastB <= topCands[0].fastB + 16) {
+      const ex = measureZlibExactBytes(rawView, topCands[i].toks, topCands[i].blks, true);
+      if (ex < bestExact) {
+        bestExact = ex;
+        bestIdx = i;
+      }
+    }
+  }
+  const win = topCands[bestIdx];
+  return encodeZlibFromBlocks(rawView, win.toks, win.cnt, win.blks);
 }

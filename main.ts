@@ -84,11 +84,14 @@ function extractRegimeSplitHints(
 }
 
 function splitHintsForPlan(planName: string, plan: Uint8Array, exactUpMask: Uint8Array, rowLen: number): number[] {
-  if (planName.startsWith('pure')) {
-    const h = extractRegimeSplitHints(plan, exactUpMask, rowLen, true);
-    return h.length >= 4 ? h : [];
-  }
-  if (planName.startsWith('bilat') || planName.startsWith('uiViterbi')) {
+  if (
+    planName.startsWith('pure') ||
+    planName.startsWith('bilat') ||
+    planName.startsWith('uiViterbi') ||
+    planName.endsWith('+cpol') ||
+    planName.endsWith('+f3pol') ||
+    planName.endsWith('+pol8')
+  ) {
     return extractRegimeSplitHints(plan, exactUpMask, rowLen, false);
   }
   return [];
@@ -147,14 +150,16 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
       k.assembleRaw(height, rowLen);
       const splitHintBytes = splitHintsForPlan(f.planName, f.plan, f.exactUpMask, rowLen);
       const zFast = compressRawInWasm(n, {
-        btSteps: 160,
-        runSteps: 32,
+        btSteps: 64,
+        runSteps: 16,
         seedMode: 'fixed',
         basinIters: 1,
         multiBlockIters: 0,
         postSplitReparse: false,
         splitHintBytes,
         rowLen,
+        bpp,
+        isPhoto: f.isPhoto,
         fastScreenOnly: true,
       });
       const tot = zFast.length + f.form.chunkOverhead;
@@ -186,46 +191,54 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
     n,
     isClean1Bpp
       ? {
-          btSteps: 288,
-          runSteps: 56,
+          btSteps: 448,
+          runSteps: 72,
           seedMode: 'fixed',
-          basinIters: 2,
+          basinIters: fin.form.colourType === 3 && fin.estTotalBytes > 16000 ? 3 : 2,
           multiBlockIters: 3,
           postSplitReparse: true,
           splitHintBytes,
           rowLen,
+          bpp,
+          isPhoto: false,
         }
       : isDensePhoto
         ? {
             btSteps: 128,
-            runSteps: 32,
+            runSteps: 36,
             seedMode: bpp > 1 ? 'chunked' : 'fixed',
             basinIters: 1,
             multiBlockIters: 2,
             postSplitReparse: false,
             splitHintBytes,
             rowLen,
+            bpp,
+            isPhoto: true,
           }
         : fin.isPhoto
           ? {
-              btSteps: bpp === 1 ? 384 : 160,
-              runSteps: 48,
+              btSteps: bpp === 1 ? 512 : 224,
+              runSteps: bpp === 1 ? 80 : 52,
               seedMode: bpp > 1 ? 'chunked' : 'fixed',
-              basinIters: bpp === 1 ? 3 : 2,
+              basinIters: bpp === 1 ? 4 : 2,
               multiBlockIters: 3,
               postSplitReparse: true,
               splitHintBytes,
               rowLen,
+              bpp,
+              isPhoto: true,
             }
           : {
-              btSteps: 176,
-              runSteps: 48,
-              seedMode: 'fixed',
+              btSteps: 224,
+              runSteps: 56,
+              seedMode: fin.planName.startsWith('uiViterbi') ? 'chunked' : 'fixed',
               basinIters: 2,
-              multiBlockIters: 2,
+              multiBlockIters: bpp === 4 ? 2 : 3,
               postSplitReparse: true,
               splitHintBytes,
               rowLen,
+              bpp,
+              isPhoto: false,
             },
   );
 
