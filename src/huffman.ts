@@ -621,6 +621,17 @@ function encodeBestHeaderFromLengths(
   };
 }
 
+export function scoreCombinedHeaderBitsFast(combined: Uint8Array): number {
+  let bestHeaderBits = 1e9;
+  for (let v = 0; v < RLE_VARIANTS.length; v++) {
+    const [m16, m17] = RLE_VARIANTS[v];
+    const rle = encodePrecodeRle(combined, m16, m17);
+    const sc = scorePrecodeStream(rle);
+    if (sc.hBits < bestHeaderBits) bestHeaderBits = sc.hBits;
+  }
+  return bestHeaderBits;
+}
+
 function buildDynamicBlockSpecForCaps(
   litFreq: Uint32Array,
   distFreq: Uint32Array,
@@ -813,7 +824,7 @@ export function buildDynamicBlockSpec(
   for (let d = 0; d < 30; d++) if (distFreq[d] > 0) activeDist++;
 
   let winLitCap = 15;
-  for (const cap of [14, 13, 12, 11]) {
+  for (const cap of [14, 13, 12, 11, 10, 9]) {
     if ((1 << cap) < activeLit || (activeDist >= 2 && (1 << cap) < activeDist)) break;
     const cand = buildDynamicBlockSpecForCaps(litFreq, distFreq, cap, cap, true);
     if (cand.totalBits < best.totalBits) {
@@ -823,7 +834,7 @@ export function buildDynamicBlockSpec(
   }
 
   if (activeDist >= 2) {
-    for (const dCap of [11, 10, 9, 8]) {
+    for (const dCap of [11, 10, 9, 8, 7, 6]) {
       if (dCap >= winLitCap || (1 << dCap) < activeDist) continue;
       const cand = buildDynamicBlockSpecForCaps(litFreq, distFreq, winLitCap, dCap, true);
       if (cand.totalBits < best.totalBits) {

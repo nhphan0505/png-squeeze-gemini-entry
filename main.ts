@@ -84,6 +84,9 @@ function extractRegimeSplitHints(
 }
 
 function splitHintsForPlan(planName: string, plan: Uint8Array, exactUpMask: Uint8Array, rowLen: number): number[] {
+  if (planName.startsWith('uiVit6Dual')) {
+    return [];
+  }
   if (
     planName.startsWith('pure') ||
     planName.startsWith('bilat') ||
@@ -111,7 +114,7 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
     const form = forms[fi];
     const isPalette = form.colourType === 3;
     const plans = findBestFilterPlans(width, height, form.bpp, form.samples, isPalette, false);
-    const keepCount = forms.length > 1 || isPalette ? 1 : Math.min(plans.length, 2);
+    const keepCount = forms.length > 1 ? 1 : Math.min(plans.length, 2);
     for (let i = 0; i < keepCount; i++) {
       finalists.push({
         form,
@@ -129,8 +132,7 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
   const bestEst = finalists[0].estTotalBytes;
   let chosenIdx = 0;
 
-  // On compact 1-bpp screenshots (<= 36 KB) with a close runner-up (e.g. exactUp-0+cpol vs pureViterbi4 on i008),
-  // screen top 2 finalists with a fast 1-pass basin parse before running multi-block Zopfli refinement on the winner.
+  // Screen close finalists on compact 1-bpp screenshots with a fast 2-iter entropy-cost WASM parse!
   if (
     bestEst <= 36000 &&
     finalists.length >= 2 &&
@@ -150,10 +152,10 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
       k.assembleRaw(height, rowLen);
       const splitHintBytes = splitHintsForPlan(f.planName, f.plan, f.exactUpMask, rowLen);
       const zFast = compressRawInWasm(n, {
-        btSteps: 64,
-        runSteps: 16,
+        btSteps: 96,
+        runSteps: 24,
         seedMode: 'fixed',
-        basinIters: 1,
+        basinIters: 2,
         multiBlockIters: 0,
         postSplitReparse: false,
         splitHintBytes,
@@ -183,33 +185,49 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
   k.u8.set(fin.plan, FILTER_PLAN_BASE);
   k.assembleRaw(height, rowLen);
 
-  const splitHintBytes = splitHintsForPlan(fin.planName, fin.plan, fin.exactUpMask, rowLen);
   const isClean1Bpp = bpp === 1 && !fin.isPhoto;
+  const isSmallPalette = fin.form.colourType === 3 && fin.estTotalBytes <= 16000;
+  const splitHintBytes =
+    fin.form.colourType === 3 ? [] : splitHintsForPlan(fin.planName, fin.plan, fin.exactUpMask, rowLen);
   const isDensePhoto = fin.estTotalBytes > 210000;
+  const outPlte = fin.form.plte ? fin.form.plte.slice() : null;
+  const palettePostOpt =
+    fin.form.colourType === 3 && outPlte !== null
+      ? {
+          plte: outPlte,
+          samples: fin.form.samples,
+          trnsLen: fin.form.trns ? fin.form.trns.length : 0,
+          plan: fin.plan,
+          exactUpMask: fin.exactUpMask,
+          width,
+          height,
+        }
+      : undefined;
 
   let zStream = compressRawInWasm(
     n,
     isClean1Bpp
       ? {
-          btSteps: 448,
-          runSteps: 72,
-          seedMode: 'fixed',
-          basinIters: fin.form.colourType === 3 && fin.estTotalBytes > 16000 ? 3 : 2,
-          multiBlockIters: 3,
+          btSteps: isSmallPalette ? 1024 : 768,
+          runSteps: isSmallPalette ? 128 : 96,
+          seedMode: fin.form.colourType === 3 && !isSmallPalette ? 'fixed' : 'both',
+          basinIters: isSmallPalette ? 6 : fin.form.colourType === 3 ? 3 : 4,
+          multiBlockIters: isSmallPalette ? 6 : fin.form.colourType === 3 ? 3 : 4,
           postSplitReparse: true,
           splitHintBytes,
           rowLen,
           bpp,
           isPhoto: false,
+          palettePostOpt,
         }
       : isDensePhoto
         ? {
-            btSteps: 128,
-            runSteps: 36,
+            btSteps: 160,
+            runSteps: 40,
             seedMode: bpp > 1 ? 'chunked' : 'fixed',
-            basinIters: 1,
+            basinIters: 2,
             multiBlockIters: 2,
-            postSplitReparse: false,
+            postSplitReparse: true,
             splitHintBytes,
             rowLen,
             bpp,
@@ -217,11 +235,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
           }
         : fin.isPhoto
           ? {
-              btSteps: bpp === 1 ? 512 : 224,
-              runSteps: bpp === 1 ? 80 : 52,
+              btSteps: bpp === 1 ? 512 : 240,
+              runSteps: bpp === 1 ? 80 : 56,
               seedMode: bpp > 1 ? 'chunked' : 'fixed',
               basinIters: bpp === 1 ? 4 : 2,
-              multiBlockIters: 3,
+              multiBlockIters: bpp === 1 ? 4 : 3,
               postSplitReparse: true,
               splitHintBytes,
               rowLen,
@@ -229,11 +247,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
               isPhoto: true,
             }
           : {
-              btSteps: 224,
+              btSteps: 240,
               runSteps: 56,
               seedMode: fin.planName.startsWith('uiViterbi') ? 'chunked' : 'fixed',
-              basinIters: 2,
-              multiBlockIters: bpp === 4 ? 2 : 3,
+              basinIters: bpp === 3 ? 3 : 2,
+              multiBlockIters: 3,
               postSplitReparse: true,
               splitHintBytes,
               rowLen,
@@ -250,7 +268,8 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
     }
   }
 
-  const candPng = buildPngFile(width, height, fin.form, zStream);
+  const outForm: ColourForm = outPlte !== null ? { ...fin.form, plte: outPlte } : fin.form;
+  const candPng = buildPngFile(width, height, outForm, zStream);
   if (verifyLosslessPng(candPng, width, height, rgba)) {
     return candPng;
   }

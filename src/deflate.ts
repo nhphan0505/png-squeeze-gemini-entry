@@ -10,6 +10,7 @@ import {
   LEN_EXTRA,
   type LzBlockSlice,
   measureZlibExactBytes,
+  scoreCombinedHeaderBitsFast,
 } from './huffman.ts';
 import {
   BLK_DCOST_BASE,
@@ -60,24 +61,33 @@ function setEntropyCostTable(
   litFreq: Uint32Array,
   distFreq: Uint32Array,
   alpha = 0.5,
+  prevLit?: Uint32Array | null,
+  prevDist?: Uint32Array | null,
+  mixPrev = 0,
 ): void {
   const base = (COST_TABLES_BASE >> 2) + blkIdx * 320;
   let totLit = 1;
-  for (let s = 0; s < 286; s++) totLit += litFreq[s];
+  for (let s = 0; s < 286; s++) {
+    totLit += litFreq[s] + (prevLit ? mixPrev * prevLit[s] : 0);
+  }
   const logDenomLit = Math.log2(totLit + 286 * alpha);
 
   for (let s = 0; s < 256; s++) {
-    const scaled = Math.round((logDenomLit - Math.log2(litFreq[s] + alpha)) * 16);
+    const f = litFreq[s] + (prevLit ? mixPrev * prevLit[s] : 0);
+    const scaled = Math.round((logDenomLit - Math.log2(f + alpha)) * 16);
     i32[base + s] = scaled < 16 ? 16 : scaled > 264 ? 264 : scaled;
   }
   for (let lc = 0; lc < 29; lc++) {
-    const scaled = Math.round((logDenomLit - Math.log2(litFreq[257 + lc] + alpha)) * 16);
+    const f = litFreq[257 + lc] + (prevLit ? mixPrev * prevLit[257 + lc] : 0);
+    const scaled = Math.round((logDenomLit - Math.log2(f + alpha)) * 16);
     const clamped = scaled < 16 ? 16 : scaled > 264 ? 264 : scaled;
     i32[base + 256 + lc] = clamped + LEN_EXTRA[lc] * 16;
   }
 
   let totDist = 0;
-  for (let d = 0; d < 30; d++) totDist += distFreq[d];
+  for (let d = 0; d < 30; d++) {
+    totDist += distFreq[d] + (prevDist ? mixPrev * prevDist[d] : 0);
+  }
   if (totDist === 0) {
     for (let d = 0; d < 30; d++) {
       i32[base + 288 + d] = (8 + DIST_EXTRA[d]) * 16;
@@ -85,7 +95,8 @@ function setEntropyCostTable(
   } else {
     const logDenomDist = Math.log2(totDist + 30 * alpha);
     for (let d = 0; d < 30; d++) {
-      const scaled = Math.round((logDenomDist - Math.log2(distFreq[d] + alpha)) * 16);
+      const f = distFreq[d] + (prevDist ? mixPrev * prevDist[d] : 0);
+      const scaled = Math.round((logDenomDist - Math.log2(f + alpha)) * 16);
       const clamped = scaled < 16 ? 16 : scaled > 264 ? 264 : scaled;
       i32[base + 288 + d] = clamped + DIST_EXTRA[d] * 16;
     }
@@ -124,6 +135,45 @@ function setExactHuffmanCostTable(
   for (let dc = 0; dc < 30; dc++) {
     const l = dl[dc];
     i32[base + 288 + dc] = (l > 0 ? l * 16 : UNSEEN_DIST) + DIST_EXTRA[dc] * 16;
+  }
+}
+
+function setSingletonPrunedCostTable(
+  i32: Int32Array,
+  blkIdx: number,
+  litFreq: Uint32Array,
+  distFreq: Uint32Array,
+): void {
+  const base = (COST_TABLES_BASE >> 2) + blkIdx * 320;
+  litFreq[256] = 1;
+  const spec = buildDynamicBlockSpec(litFreq, distFreq);
+  const fixedBits = computeFixedBlockBits(litFreq, distFreq);
+
+  if (fixedBits < spec.totalBits) {
+    setFixedCostTable(i32, blkIdx);
+    return;
+  }
+
+  const ll = spec.litLenLengths;
+  const dl = spec.distLengths;
+  const tax = (f: number, isTail: boolean): number => {
+    let t = f === 1 ? 48 : f === 2 ? 24 : 0;
+    if (isTail && f <= 2) t += 32;
+    return t;
+  };
+
+  for (let s = 0; s < 256; s++) {
+    const f = litFreq[s];
+    i32[base + s] = f > 0 ? ll[s] * 16 + tax(f, false) : 256;
+  }
+  for (let lc = 0; lc < 29; lc++) {
+    const s = 257 + lc;
+    const f = litFreq[s];
+    i32[base + 256 + lc] = (f > 0 ? ll[s] * 16 + tax(f, s === spec.hlit - 1) : 256) + LEN_EXTRA[lc] * 16;
+  }
+  for (let dc = 0; dc < 30; dc++) {
+    const f = distFreq[dc];
+    i32[base + 288 + dc] = (f > 0 ? dl[dc] * 16 + tax(f, dc === spec.hdist - 1) : 248) + DIST_EXTRA[dc] * 16;
   }
 }
 
@@ -987,6 +1037,16 @@ function concentrateDistancesInWasm(
   }
 }
 
+export interface PalettePostOpt {
+  plte: Uint8Array;
+  samples: Uint8Array;
+  trnsLen: number;
+  plan: Uint8Array;
+  exactUpMask: Uint8Array;
+  width: number;
+  height: number;
+}
+
 export interface DeflateOptions {
   btSteps?: number;
   runSteps?: number;
@@ -999,6 +1059,7 @@ export interface DeflateOptions {
   bpp?: number;
   isPhoto?: boolean;
   fastScreenOnly?: boolean;
+  palettePostOpt?: PalettePostOpt;
 }
 
 export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Array {
@@ -1039,10 +1100,10 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         return;
       }
     }
-    if (topCands.length < 6 || fastB < topCands[topCands.length - 1].fastB) {
+    if (topCands.length < 10 || fastB < topCands[topCands.length - 1].fastB) {
       topCands.push({ fastB, cnt, blks, toks: toks.slice(0, cnt) });
       topCands.sort((a, b) => a.fastB - b.fastB);
-      if (topCands.length > 6) topCands.pop();
+      if (topCands.length > 10) topCands.pop();
     }
   };
 
@@ -1078,6 +1139,8 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     if (basin === 0) {
       k.i32[BLOCK_STARTS_BASE >> 2] = 0;
       setFixedCostTable(k.i32, 0);
+      let prevG0Lit: Uint32Array | null = null;
+      let prevG0Dist: Uint32Array | null = null;
       for (let it = 0; it < basinIters; it++) {
         k.optimalParseBackward(n, 1);
         parsed = extractTokensWasm(k, n);
@@ -1108,8 +1171,15 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
             }
           }
           parsed.litFreq[256] = 1;
-          if (it === 0) setEntropyCostTable(k.i32, 0, parsed.litFreq, parsed.distFreq, 0.35);
-          else setExactHuffmanCostTable(k.i32, 0, parsed.litFreq, parsed.distFreq);
+          if (it === 0) {
+            setEntropyCostTable(k.i32, 0, parsed.litFreq, parsed.distFreq, 0.35);
+          } else if (it === 1 && basinIters >= 4) {
+            setEntropyCostTable(k.i32, 0, parsed.litFreq, parsed.distFreq, 0.08, prevG0Lit, prevG0Dist, 0.5);
+          } else {
+            setExactHuffmanCostTable(k.i32, 0, parsed.litFreq, parsed.distFreq);
+          }
+          prevG0Lit = parsed.litFreq.slice();
+          prevG0Dist = parsed.distFreq.slice();
         }
       }
     } else {
@@ -1179,6 +1249,8 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     let basinBestTokens = seed.tokens;
     let basinBestOff = seed.rawOff;
     let basinBestCount = seed.count;
+    let prevRoundLits: Uint32Array[] | null = null;
+    let prevRoundDists: Uint32Array[] | null = null;
 
     const runOneParse = (
       blks: LzBlockSlice[],
@@ -1186,8 +1258,12 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       offs: Uint32Array,
       smoothAlpha: number,
       distPasses = 2,
+      mixPrev = 0,
+      singletonPrune = false,
     ) => {
       const M = blks.length;
+      const nextLits: Uint32Array[] = [];
+      const nextDists: Uint32Array[] = [];
       for (let m = 0; m < M; m++) {
         const blk = blks[m];
         k.i32[(BLOCK_STARTS_BASE >> 2) + m] = blk.rawStart;
@@ -1202,9 +1278,16 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
             blkDist[DIST_CODE[dist]]++;
           }
         }
-        if (smoothAlpha > 0) setEntropyCostTable(k.i32, m, blkLit, blkDist, smoothAlpha);
+        const pL = mixPrev > 0 && prevRoundLits !== null && prevRoundLits.length === M ? prevRoundLits[m] : null;
+        const pD = mixPrev > 0 && prevRoundDists !== null && prevRoundDists.length === M ? prevRoundDists[m] : null;
+        if (smoothAlpha > 0) setEntropyCostTable(k.i32, m, blkLit, blkDist, smoothAlpha, pL, pD, mixPrev);
+        else if (singletonPrune) setSingletonPrunedCostTable(k.i32, m, blkLit, blkDist);
         else setExactHuffmanCostTable(k.i32, m, blkLit, blkDist);
+        nextLits.push(blkLit.slice());
+        nextDists.push(blkDist.slice());
       }
+      prevRoundLits = nextLits;
+      prevRoundDists = nextDists;
       k.optimalParseBackward(n, M);
       const reparsed = extractTokensWasm(k, n);
       const snapped: LzBlockSlice[] = [];
@@ -1236,10 +1319,12 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
 
     for (let round = 0; round < iters; round++) {
       const useSmooth = round === 0 && iters >= 3 && (isPhoto || bpp < 4);
-      let res = runOneParse(curBlocks, curTokens, curRawOff, useSmooth ? 0.25 : 0, round === iters - 1 ? 2 : 1);
+      const smoothAlpha = useSmooth ? 0.25 : round === 1 && iters >= 4 ? 0.06 : 0;
+      const mixPrev = round === 1 && iters >= 4 ? 0.5 : 0;
+      let res = runOneParse(curBlocks, curTokens, curRawOff, smoothAlpha, round === iters - 1 ? 2 : 1, mixPrev);
       if (res.snapped.length > 0) {
         let snapFast = measureZlibExactBytes(rawView, res.rToks, res.snapped, false);
-        if (useSmooth && !isPhoto && snapFast > basinBestFast + 24) {
+        if (smoothAlpha > 0 && !isPhoto && snapFast > basinBestFast + 24) {
           const exactRes = runOneParse(curBlocks, curTokens, curRawOff, 0);
           if (exactRes.snapped.length > 0) {
             const exactFast = measureZlibExactBytes(rawView, exactRes.rToks, exactRes.snapped, false);
@@ -1257,7 +1342,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
           basinBestOff = res.rOffs;
           basinBestCount = res.rCount;
         }
-        if (snapFast <= basinBestFast + (useSmooth ? 160 : 16)) {
+        if (snapFast <= basinBestFast + (smoothAlpha > 0 ? 160 : 24)) {
           curBlocks = res.snapped;
           curTokens = res.rToks;
           curRawOff = res.rOffs;
@@ -1280,18 +1365,30 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         const candFast = measureZlibExactBytes(rawView, splitCopy, reSplitBlocks, false);
         recordCandidate(splitCopy, basinBestCount, reSplitBlocks, true);
 
-        if (candFast <= basinBestFast + 8) {
+        let ranFinPrn = false;
+        if (candFast <= basinBestFast + 12) {
           const F = reSplitBlocks.length;
           if (postSplitReparse && F > 1) {
-            const fin = runOneParse(reSplitBlocks, splitCopy, basinBestOff, 0, 2);
+            const fin = runOneParse(reSplitBlocks, splitCopy, basinBestOff, 0, 3);
             if (fin.snapped.length > 0) {
               recordCandidate(fin.rToks, fin.rCount, fin.snapped, true);
+              const prn = runOneParse(fin.snapped, fin.rToks, fin.rOffs, 0, 2, 0, true);
+              if (prn.snapped.length > 0) {
+                recordCandidate(prn.rToks, prn.rCount, prn.snapped, true);
+              }
+              ranFinPrn = true;
             }
           }
         }
         const bestCopy = basinBestTokens.slice(0, basinBestCount);
-        concentrateDistancesInWasm(k, rawView, n, bestCopy, basinBestOff, basinBestCount, basinBestBlocks, rowLen, bpp, 2);
+        concentrateDistancesInWasm(k, rawView, n, bestCopy, basinBestOff, basinBestCount, basinBestBlocks, rowLen, bpp, 3);
         recordCandidate(bestCopy, basinBestCount, basinBestBlocks, true);
+        if (!ranFinPrn) {
+          const bestPrn = runOneParse(basinBestBlocks, bestCopy, basinBestOff, 0, 2, 0, true);
+          if (bestPrn.snapped.length > 0) {
+            recordCandidate(bestPrn.rToks, bestPrn.rCount, bestPrn.snapped, true);
+          }
+        }
       }
     }
   };
@@ -1301,7 +1398,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     if (
       seedMode === 'both' &&
       basinSeeds.length > 1 &&
-      basinSeeds[1].fastBytes <= basinSeeds[0].fastBytes * 1.0025 + 32
+      basinSeeds[1].fastBytes <= basinSeeds[0].fastBytes * 1.003 + 48
     ) {
       refineBasin(basinSeeds[1], Math.max(2, multiBlockIters - 1));
     }
@@ -1310,7 +1407,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   let bestIdx = 0;
   let bestExact = measureZlibExactBytes(rawView, topCands[0].toks, topCands[0].blks, true);
   for (let i = 1; i < topCands.length; i++) {
-    if (topCands[i].fastB <= topCands[0].fastB + 16) {
+    if (topCands[i].fastB <= topCands[0].fastB + 24) {
       const ex = measureZlibExactBytes(rawView, topCands[i].toks, topCands[i].blks, true);
       if (ex < bestExact) {
         bestExact = ex;
@@ -1319,5 +1416,159 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     }
   }
   const win = topCands[bestIdx];
+
+  // Exact Token-Invariant Post-Zopfli Palette Permutation (minimizes Dynamic Huffman header RLE across all blocks!)
+  if (opts.palettePostOpt) {
+    const { plte, samples, trnsLen, plan, exactUpMask, width, height } = opts.palettePostOpt;
+    const P = Math.floor(plte.length / 3);
+    const pinned = new Uint8Array(256);
+    for (let i = 0; i < trnsLen; i++) pinned[i] = 1;
+    pinned[0] = 1;
+    for (let y = 0; y < height; y++) {
+      pinned[plan[y]] = 1;
+      if (plan[y] !== 0 && !(plan[y] === 2 && exactUpMask[y] === 1)) {
+        const r0 = y * width;
+        for (let x = 0; x < width; x++) pinned[samples[r0 + x]] = 1;
+        if (y > 0) {
+          const rp = (y - 1) * width;
+          for (let x = 0; x < width; x++) pinned[samples[rp + x]] = 1;
+        }
+      }
+    }
+    const freeSyms: number[] = [];
+    for (let c = 0; c < P; c++) {
+      if (pinned[c] === 0) freeSyms.push(c);
+    }
+    if (freeSyms.length >= 2) {
+      const B = win.blks.length;
+      const dynCombs: Uint8Array[] = [];
+      const dynOrigLL: Uint8Array[] = [];
+      const origL = new Uint32Array(286);
+      const origD = new Uint32Array(30);
+      for (let b = 0; b < B; b++) {
+        const bk = win.blks[b];
+        origL.fill(0);
+        origD.fill(0);
+        let pos = bk.rawStart;
+        for (let t = bk.tokenStart; t < bk.tokenEnd; t++) {
+          const tok = win.toks[t];
+          const d = tok >>> 16;
+          if (d === 0) origL[rawView[pos++]]++;
+          else {
+            const len = tok & 0xffff;
+            origL[257 + LEN_CODE[len]]++;
+            origD[DIST_CODE[d]]++;
+            pos += len;
+          }
+        }
+        origL[256] = 1;
+        const spec = buildDynamicBlockSpec(origL, origD, true);
+        const fixB = computeFixedBlockBits(origL, origD);
+        if (spec.totalBits < fixB) {
+          const comb = new Uint8Array(spec.hlit + spec.hdist);
+          comb.set(spec.litLenLengths.subarray(0, spec.hlit), 0);
+          comb.set(spec.distLengths.subarray(0, spec.hdist), spec.hlit);
+          dynCombs.push(comb);
+          dynOrigLL.push(spec.litLenLengths.slice(0, 256));
+        }
+      }
+      if (dynCombs.length > 0) {
+        const F = freeSyms.length;
+        const D = dynCombs.length;
+        const evalPermBits = (perm: number[]): number => {
+          let tot = 0;
+          for (let d = 0; d < D; d++) {
+            const comb = dynCombs[d];
+            const ll = dynOrigLL[d];
+            for (let i = 0; i < F; i++) {
+              comb[freeSyms[i]] = ll[perm[i]];
+            }
+            tot += scoreCombinedHeaderBitsFast(comb);
+          }
+          return tot;
+        };
+        const perm = freeSyms.slice();
+        const baseBits = evalPermBits(perm);
+        let bestBits = baseBits;
+        let improved = true;
+        while (improved) {
+          improved = false;
+          for (let i = 0; i < F - 1; i++) {
+            for (let j = i + 1; j < F; j++) {
+              const tmp = perm[i];
+              perm[i] = perm[j];
+              perm[j] = tmp;
+              const b = evalPermBits(perm);
+              if (b < bestBits) {
+                bestBits = b;
+                improved = true;
+              } else {
+                perm[j] = perm[i];
+                perm[i] = tmp;
+              }
+            }
+          }
+          for (let i = 0; i < F; i++) {
+            const val = perm[i];
+            for (let j = 0; j < F; j++) {
+              if (j === i) continue;
+              if (j < i) {
+                for (let kIdx = i; kIdx > j; kIdx--) perm[kIdx] = perm[kIdx - 1];
+                perm[j] = val;
+              } else {
+                for (let kIdx = i; kIdx < j; kIdx++) perm[kIdx] = perm[kIdx + 1];
+                perm[j] = val;
+              }
+              const b = evalPermBits(perm);
+              if (b < bestBits) {
+                bestBits = b;
+                improved = true;
+                break;
+              } else {
+                if (j < i) {
+                  for (let kIdx = j; kIdx < i; kIdx++) perm[kIdx] = perm[kIdx + 1];
+                  perm[i] = val;
+                } else {
+                  for (let kIdx = j; kIdx > i; kIdx--) perm[kIdx] = perm[kIdx - 1];
+                  perm[i] = val;
+                }
+              }
+            }
+          }
+        }
+        if (bestBits < baseBits) {
+          const oldToNew = new Uint8Array(256);
+          for (let i = 0; i < 256; i++) oldToNew[i] = i;
+          for (let i = 0; i < F; i++) {
+            oldToNew[perm[i]] = freeSyms[i];
+          }
+          const rawBackup = rawView.slice();
+          const rLen = width + 1;
+          for (let y = 0; y < height; y++) {
+            if (plan[y] === 0) {
+              const rOff = y * rLen + 1;
+              for (let x = 0; x < width; x++) {
+                rawView[rOff + x] = oldToNew[rawView[rOff + x]];
+              }
+            }
+          }
+          const newExact = measureZlibExactBytes(rawView, win.toks, win.blks, true);
+          if (newExact <= bestExact) {
+            const oldPlte = plte.slice();
+            for (let i = 0; i < F; i++) {
+              const newIdx = freeSyms[i];
+              const oldIdx = perm[i];
+              plte[newIdx * 3] = oldPlte[oldIdx * 3];
+              plte[newIdx * 3 + 1] = oldPlte[oldIdx * 3 + 1];
+              plte[newIdx * 3 + 2] = oldPlte[oldIdx * 3 + 2];
+            }
+          } else {
+            rawView.set(rawBackup);
+          }
+        }
+      }
+    }
+  }
+
   return encodeZlibFromBlocks(rawView, win.toks, win.cnt, win.blks);
 }
