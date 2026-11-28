@@ -398,17 +398,15 @@ function scorePrecodeStream(rle: PrecodeStream): { hBits: number; preLengths: Ui
   return { hBits, preLengths, hclen };
 }
 
-export function buildDynamicBlockSpec(
+function buildDynamicBlockSpecForCaps(
   litFreq: Uint32Array,
   distFreq: Uint32Array,
-  exactRleDp = false,
+  maxLitBits: number,
+  maxDistBits: number,
+  exactRleDp: boolean,
 ): EncodedDynamicHeader {
-  // Ensure EOB (256) is present
-  if (litFreq[256] === 0) litFreq[256] = 1;
+  const litLenLengths = buildCodeLengths(litFreq, 286, maxLitBits);
 
-  const litLenLengths = buildCodeLengths(litFreq, 286, 15);
-
-  // Check how many distance symbols are used
   let activeDist = 0;
   let singleDistSym = -1;
   for (let d = 0; d < 30; d++) {
@@ -420,14 +418,12 @@ export function buildDynamicBlockSpec(
   let distLengths: Uint8Array;
   if (activeDist === 0) {
     distLengths = new Uint8Array(30);
-    // All 0s, hdist=1 -> 1 zero-length code in header (100% valid RFC 1951 & zlib)
   } else if (activeDist === 1) {
     distLengths = new Uint8Array(30);
     distLengths[singleDistSym] = 1;
-    // Add a dummy 1-bit companion so Kraft sum == 1 for strict decoders
     distLengths[singleDistSym === 0 ? 1 : 0] = 1;
   } else {
-    distLengths = buildCodeLengths(distFreq, 30, 15);
+    distLengths = buildCodeLengths(distFreq, 30, maxDistBits);
   }
 
   let hlit = 286;
@@ -495,6 +491,31 @@ export function buildDynamicBlockSpec(
     headerBits: bestHeaderBits,
     totalBits: bestHeaderBits + payloadBits,
   };
+}
+
+export function buildDynamicBlockSpec(
+  litFreq: Uint32Array,
+  distFreq: Uint32Array,
+  exactRleDp = false,
+): EncodedDynamicHeader {
+  if (litFreq[256] === 0) litFreq[256] = 1;
+  let best = buildDynamicBlockSpecForCaps(litFreq, distFreq, 15, 15, exactRleDp);
+  if (!exactRleDp) return best;
+
+  let activeLit = 0;
+  for (let s = 0; s < 286; s++) if (litFreq[s] > 0) activeLit++;
+  let activeDist = 0;
+  for (let d = 0; d < 30; d++) if (distFreq[d] > 0) activeDist++;
+
+  // Test shallower maxBits caps (trims PRECODE_ORDER tail 13/14/15 and boosts RLE symbol 16 repeats)
+  for (const cap of [14, 13, 12, 11]) {
+    if ((1 << cap) < activeLit || (activeDist >= 2 && (1 << cap) < activeDist)) break;
+    const cand = buildDynamicBlockSpecForCaps(litFreq, distFreq, cap, cap, true);
+    if (cand.totalBits < best.totalBits) {
+      best = cand;
+    }
+  }
+  return best;
 }
 
 export function computeFixedBlockBits(litFreq: Uint32Array, distFreq: Uint32Array): number {
@@ -593,6 +614,54 @@ export interface LzBlockSlice {
   tokenEnd: number;
   rawStart: number;
   rawEnd: number;
+}
+
+/**
+ * Computes the exact byte length that `encodeZlibFromBlocks` will emit without bit-packing or Adler-32 scanning.
+ */
+export function measureZlibExactBytes(
+  raw: Uint8Array,
+  tokens: Uint32Array,
+  blocks: LzBlockSlice[],
+): number {
+  let bitOffset = 16;
+  const litFreq = new Uint32Array(286);
+  const distFreq = new Uint32Array(30);
+
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const blk = blocks[bi];
+    const rawLen = blk.rawEnd - blk.rawStart;
+    litFreq.fill(0);
+    distFreq.fill(0);
+    let pos = blk.rawStart;
+    for (let t = blk.tokenStart; t < blk.tokenEnd; t++) {
+      const tok = tokens[t];
+      const dist = tok >>> 16;
+      if (dist === 0) {
+        litFreq[raw[pos++]]++;
+      } else {
+        const len = tok & 0xffff;
+        litFreq[257 + LEN_CODE[len]]++;
+        distFreq[DIST_CODE[dist]]++;
+        pos += len;
+      }
+    }
+    litFreq[256] = 1;
+
+    const dynBits = buildDynamicBlockSpec(litFreq, distFreq, true).totalBits;
+    const fixedBits = computeFixedBlockBits(litFreq, distFreq);
+    const numStoredChunks = Math.max(1, Math.ceil(rawLen / 65535));
+    const curBitMod8 = bitOffset & 7;
+    const firstPadBits = (8 - ((curBitMod8 + 3) & 7)) & 7;
+    const storedBits = 3 + firstPadBits + 32 + rawLen * 8 + (numStoredChunks - 1) * 40;
+
+    let best = dynBits;
+    if (fixedBits < best) best = fixedBits;
+    if (storedBits < best) best = storedBits;
+    bitOffset += best;
+  }
+
+  return ((bitOffset + 7) >>> 3) + 4;
 }
 
 /**

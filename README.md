@@ -8,9 +8,9 @@ Lossless bit-depth-8 PNG compressor built from scratch in Node 22 TypeScript + i
 
 ## Architecture
 
-- **Exact Colour & Palette Reduction (`src/png.ts`)**: Losslessly selects among colour types `0, 2, 3, 4, 6` at bit depth `8` (preserving hidden RGB under `alpha === 0` pixels), binary `tRNS` colour keys, frequency-ordered palettes (`pal-count`), and 2-opt spatial-adjacency TSP palettes (`pal-tsp`).
-- **Regime-Adaptive Filter Optimization (`src/filters.ts`)**: Combines bilateral `±32 KiB` multi-scale window optimization, pure-4 and 6-mode macro-band Viterbi DP with 1-row boundary snapping, and causal-cone coordinate-descent polish.
-- **Inline WebAssembly 64K-Ring 256K-BT3 + Sparse-Table RMQ Zopfli (`src/wasm.ts`, `src/deflate.ts`, `src/huffman.ts`)**: Custom WASM bytecode kernels for alias-free 64K-ring 256K-bucket binary-tree + symmetric run-transition Pareto match finding, exact-258 backward DP with 6-level ring Sparse-Table RMQ, multi-basin block-splitting DP with post-split token re-alignment, Katajainen length-limited canonical Huffman (`<= 15` / `<= 7` bits), and shortest-path DAG precode RLE.
+- **Exact Colour & Palette Reduction (`src/png.ts`)**: Losslessly selects among colour types `0, 2, 3, 4, 6` at bit depth `8` (preserving hidden RGB under `alpha === 0` pixels), binary `tRNS` colour keys, and frequency-ordered palettes (`pal-count`).
+- **Regime-Adaptive Filter Optimization (`src/filters.ts`)**: Combines bilateral multi-scale window optimization, pure-4 and pure-5 (`[0..4]` including `Average`) macro-band Viterbi DP with branch-and-bound pruning and 1-row boundary snapping, and causal-cone coordinate-descent polish.
+- **Inline WebAssembly 64K-Ring BT3/HEAD4 + Distance-Concentrated Zopfli (`src/wasm.ts`, `src/deflate.ts`, `src/huffman.ts`)**: Custom WASM bytecode kernels for alias-free 64K-ring 256K-bucket binary-tree + 262K-bucket 4-byte hash chain + symmetric run-transition Pareto match finding, exact-258 backward DP with 5-level ring Sparse-Table RMQ, iterative WASM block-Huffman distance concentration across `k * rowLen` and 3/4-byte backward chains, recursive Katajainen block bisection, and multi-cap (`11..15`) shortest-path DAG precode RLE.
 
 ## Run
 

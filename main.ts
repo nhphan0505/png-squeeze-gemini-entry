@@ -50,33 +50,8 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
   for (let fi = 0; fi < forms.length; fi++) {
     const form = forms[fi];
     const isPalette = form.colourType === 3;
-    if (fi > 0 && isPalette && forms[0].colourType === 3) {
-      const tspPlans = findBestFilterPlans(width, height, form.bpp, form.samples, true, true);
-      const bestTsp = tspPlans[0];
-      // Compete delta-adapted TSP plan against pal-count's multi-scale bilateral plan
-      if (bestTsp.estBytes + form.chunkOverhead < finalists[0].estTotalBytes) {
-        finalists.push({
-          form,
-          planName: bestTsp.name,
-          plan: bestTsp.plan,
-          estTotalBytes: bestTsp.estBytes + form.chunkOverhead,
-          isPhoto: false,
-          exactUpMask: bestTsp.exactUpMask,
-        });
-      } else {
-        finalists.push({
-          form,
-          planName: finalists[0].planName,
-          plan: finalists[0].plan,
-          estTotalBytes: finalists[0].estTotalBytes,
-          isPhoto: false,
-          exactUpMask: finalists[0].exactUpMask,
-        });
-      }
-      continue;
-    }
     const plans = findBestFilterPlans(width, height, form.bpp, form.samples, isPalette, false);
-    const keepCount = forms.length > 1 ? 1 : Math.min(plans.length, 2);
+    const keepCount = forms.length > 1 || isPalette ? 1 : Math.min(plans.length, 2);
     for (let i = 0; i < keepCount; i++) {
       finalists.push({
         form,
@@ -91,95 +66,129 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
 
   finalists.sort((a, b) => a.estTotalBytes - b.estTotalBytes);
 
-  let bestPng: Uint8Array | null = null;
   const bestEst = finalists[0].estTotalBytes;
+  let chosenIdx = 0;
 
-  // On compact high-leverage images (<= 36 KB), evaluate top 2 finalists (e.g. pal-count vs delta-optimized pal-tsp, or top 2 grey plans)
-  const maxTrials = bestEst <= 36000 ? Math.min(2, finalists.length) : 1;
-
-  for (let idx = 0; idx < maxTrials; idx++) {
-    const fin = finalists[idx];
-    if (idx > 0 && fin.estTotalBytes > bestEst * 1.025 + 64) continue;
-
-    const bpp = fin.form.bpp;
-    const stride = width * bpp;
-    const rowLen = stride + 1;
-    const n = height * rowLen;
-
-    k.u8.set(fin.form.samples, SAMPLES_BASE);
-    k.precomputeFilters(width, height, bpp);
-    k.u8.set(fin.plan, FILTER_PLAN_BASE);
-    k.assembleRaw(height, rowLen);
-
-    const splitHintBytes = fin.planName.startsWith('dictBrute')
-      ? []
-      : extractRegimeSplitHints(fin.plan, fin.exactUpMask, rowLen);
-    const isClean1Bpp = bpp === 1 && !fin.isPhoto;
-    const isDensePhoto = fin.estTotalBytes > 210000;
-
-    let zStream = compressRawInWasm(
-      n,
-      isClean1Bpp
-        ? {
-            btSteps: 640,
-            runSteps: 96,
-            basins: 2,
-            basinIters: 2,
-            multiBlockIters: 3,
-            splitHintBytes,
-          }
-        : isDensePhoto
-          ? {
-              btSteps: 160,
-              runSteps: 48,
-              basins: 2,
-              basinIters: 2,
-              multiBlockIters: 1,
-              splitHintBytes,
-            }
-          : fin.isPhoto
-            ? {
-                btSteps: bpp === 1 ? 512 : 288,
-                runSteps: 64,
-                basins: 2,
-                basinIters: bpp === 1 ? 3 : 2,
-                multiBlockIters: 3,
-                splitHintBytes,
-              }
-            : {
-                btSteps: 320,
-                runSteps: 64,
-                basins: 2,
-                basinIters: 2,
-                multiBlockIters: 2,
-                splitHintBytes,
-              },
-    );
-
-    if (isDensePhoto) {
-      const rawSlice = k.u8.subarray(RAW_BASE, RAW_BASE + n);
-      const zFilt = deflateSync(rawSlice, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED });
-      if (zFilt.length < zStream.length) {
-        zStream = new Uint8Array(zFilt.buffer, zFilt.byteOffset, zFilt.length);
-      }
-    }
-
-    const candPng = buildPngFile(width, height, fin.form, zStream);
-    if (bestPng === null || candPng.length < bestPng.length) {
-      if (verifyLosslessPng(candPng, width, height, rgba)) {
-        bestPng = candPng;
-      } else {
-        const rawSlice = k.u8.subarray(RAW_BASE, RAW_BASE + n);
-        const zlibFallback = new Uint8Array(deflateSync(rawSlice, { level: 9, memLevel: 9 }));
-        const safePng = buildPngFile(width, height, fin.form, zlibFallback);
-        if (bestPng === null || safePng.length < bestPng.length) {
-          bestPng = safePng;
-        }
+  // On compact 1-bpp screenshots (<= 36 KB) with a close runner-up (e.g. exactUp-0+cpol vs pureViterbi4 on i008),
+  // screen top 2 finalists with a fast 1-pass basin parse before running multi-block Zopfli refinement on the winner.
+  if (
+    bestEst <= 36000 &&
+    finalists.length >= 2 &&
+    finalists[1].estTotalBytes <= bestEst * 1.025 + 64
+  ) {
+    let bestFastBytes = 1e18;
+    for (let idx = 0; idx < 2; idx++) {
+      const f = finalists[idx];
+      const bpp = f.form.bpp;
+      const rowLen = width * bpp + 1;
+      const n = height * rowLen;
+      k.u8.set(f.form.samples, SAMPLES_BASE);
+      k.precomputeFilters(width, height, bpp);
+      k.u8.set(f.plan, FILTER_PLAN_BASE);
+      k.assembleRaw(height, rowLen);
+      const splitHintBytes =
+        f.planName.startsWith('dictBrute') || f.planName.startsWith('pure')
+          ? []
+          : extractRegimeSplitHints(f.plan, f.exactUpMask, rowLen);
+      const zFast = compressRawInWasm(n, {
+        btSteps: 160,
+        runSteps: 32,
+        seedMode: 'fixed',
+        basinIters: 1,
+        multiBlockIters: 0,
+        postSplitReparse: false,
+        splitHintBytes,
+        rowLen,
+        fastScreenOnly: true,
+      });
+      const tot = zFast.length + f.form.chunkOverhead;
+      if (tot < bestFastBytes) {
+        bestFastBytes = tot;
+        chosenIdx = idx;
       }
     }
   }
 
-  return bestPng!;
+  const fin = finalists[chosenIdx];
+  const bpp = fin.form.bpp;
+  const stride = width * bpp;
+  const rowLen = stride + 1;
+  const n = height * rowLen;
+
+  k.u8.set(fin.form.samples, SAMPLES_BASE);
+  k.precomputeFilters(width, height, bpp);
+  k.u8.set(fin.plan, FILTER_PLAN_BASE);
+  k.assembleRaw(height, rowLen);
+
+  const splitHintBytes =
+    fin.planName.startsWith('dictBrute') || fin.planName.startsWith('pure')
+      ? []
+      : extractRegimeSplitHints(fin.plan, fin.exactUpMask, rowLen);
+  const isClean1Bpp = bpp === 1 && !fin.isPhoto;
+  const isDensePhoto = fin.estTotalBytes > 210000;
+
+  let zStream = compressRawInWasm(
+    n,
+    isClean1Bpp
+      ? {
+          btSteps: 576,
+          runSteps: 80,
+          seedMode: 'fixed',
+          basinIters: 2,
+          multiBlockIters: 3,
+          postSplitReparse: true,
+          splitHintBytes,
+          rowLen,
+        }
+      : isDensePhoto
+        ? {
+            btSteps: 144,
+            runSteps: 40,
+            seedMode: bpp > 1 ? 'chunked' : 'fixed',
+            basinIters: 2,
+            multiBlockIters: 1,
+            postSplitReparse: false,
+            splitHintBytes,
+            rowLen,
+          }
+        : fin.isPhoto
+          ? {
+              btSteps: bpp === 1 ? 448 : 208,
+              runSteps: 56,
+              seedMode: bpp > 1 ? 'chunked' : 'fixed',
+              basinIters: bpp === 1 ? 3 : 2,
+              multiBlockIters: 3,
+              postSplitReparse: true,
+              splitHintBytes,
+              rowLen,
+            }
+          : {
+              btSteps: 224,
+              runSteps: 56,
+              seedMode: 'fixed',
+              basinIters: 2,
+              multiBlockIters: 2,
+              postSplitReparse: fin.estTotalBytes <= 58000,
+              splitHintBytes,
+              rowLen,
+            },
+  );
+
+  if (isDensePhoto) {
+    const rawSlice = k.u8.subarray(RAW_BASE, RAW_BASE + n);
+    const zFilt = deflateSync(rawSlice, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED });
+    if (zFilt.length < zStream.length) {
+      zStream = new Uint8Array(zFilt.buffer, zFilt.byteOffset, zFilt.length);
+    }
+  }
+
+  const candPng = buildPngFile(width, height, fin.form, zStream);
+  if (verifyLosslessPng(candPng, width, height, rgba)) {
+    return candPng;
+  }
+  const rawSlice = k.u8.subarray(RAW_BASE, RAW_BASE + n);
+  const zlibFallback = new Uint8Array(deflateSync(rawSlice, { level: 9, memLevel: 9 }));
+  return buildPngFile(width, height, fin.form, zlibFallback);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
