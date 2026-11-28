@@ -225,11 +225,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
     n,
     isClean1Bpp
       ? {
-          btSteps: isSmallPalette ? 512 : 384,
+          btSteps: isSmallPalette ? 256 : 192,
           runSteps: isSmallPalette ? 80 : 64,
           seedMode: isSmallPalette ? 'both' : 'fixed',
-          basinIters: 3,
-          multiBlockIters: 3,
+          basinIters: 2,
+          multiBlockIters: 2,
           postSplitReparse: true,
           splitHintBytes,
           rowLen,
@@ -252,11 +252,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
           }
         : fin.isPhoto
           ? {
-              btSteps: bpp === 1 ? 320 : 176,
+              btSteps: bpp === 1 ? 160 : 96,
               runSteps: bpp === 1 ? 64 : 48,
               seedMode: bpp > 1 ? 'chunked' : 'fixed',
-              basinIters: bpp === 1 ? 3 : 2,
-              multiBlockIters: bpp === 1 ? 2 : 2,
+              basinIters: 2,
+              multiBlockIters: 1,
               postSplitReparse: true,
               splitHintBytes,
               rowLen,
@@ -264,11 +264,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
               isPhoto: true,
             }
           : {
-              btSteps: fin.estTotalBytes <= 95000 ? 224 : 176,
+              btSteps: fin.estTotalBytes <= 95000 ? 112 : 96,
               runSteps: fin.estTotalBytes <= 95000 ? 56 : 48,
               seedMode: fin.planName.startsWith('uiViterbi') ? 'chunked' : 'fixed',
               basinIters: 2,
-              multiBlockIters: 2,
+              multiBlockIters: 1,
               postSplitReparse: true,
               splitHintBytes,
               rowLen,
