@@ -225,11 +225,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
     n,
     isClean1Bpp
       ? {
-          btSteps: fin.form.colourType === 3 && !isSmallPalette ? 640 : 896,
-          runSteps: fin.form.colourType === 3 && !isSmallPalette ? 96 : 112,
-          seedMode: fin.form.colourType === 3 && !isSmallPalette ? 'fixed' : 'both',
-          basinIters: isSmallPalette ? 5 : fin.form.colourType === 3 ? 3 : 4,
-          multiBlockIters: isSmallPalette ? 4 : fin.form.colourType === 3 ? 3 : 4,
+          btSteps: isSmallPalette ? 1024 : fin.form.colourType === 3 ? 640 : 768,
+          runSteps: isSmallPalette ? 128 : 96,
+          seedMode: isSmallPalette ? 'both' : 'fixed',
+          basinIters: isSmallPalette ? 5 : 3,
+          multiBlockIters: isSmallPalette ? 4 : 3,
           postSplitReparse: true,
           splitHintBytes,
           rowLen,

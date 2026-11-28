@@ -1083,9 +1083,9 @@ export function findBestFilterPlans(
       exactUpZeros,
       pairsPlan,
       fixedPlans[0],
-      [36, 12, 4, 2, 1],
-      7,
-      32768,
+      [36, 12, 4, 2],
+      6,
+      24576,
       [0, 5],
     );
     if (evEx > 15800) {
@@ -1101,9 +1101,9 @@ export function findBestFilterPlans(
           exactUpZeros,
           pairsPlan,
           fixedPlans[0],
-          [36, 12, 4, 2, 1],
-          7,
-          32768,
+          [36, 12, 4, 2],
+          6,
+          24576,
           [0, 2, 5],
         );
         if (!arraysEqual(bilat025, pureExUp05)) {

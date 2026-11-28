@@ -1211,8 +1211,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     fastBytes: number;
   }
   const basinSeeds: BasinSeed[] = [];
-  const basinsToRun =
-    seedMode === 'fixed' ? [0] : seedMode === 'chunked' ? [1] : n <= 1000000 && !opts.fastScreenOnly ? [0, 1, 2] : [0, 1];
+  const basinsToRun = seedMode === 'fixed' ? [0] : seedMode === 'chunked' ? [1] : [0, 1];
 
   const beamFor = (cnt: number) => (bpp > 1 && !isPhoto && cnt <= 36000 ? 36 : 18);
 
@@ -1465,7 +1464,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       }
 
       // Mid-Basin Pass-2b Re-Split: record intermediate specialized block split into candidate pool without perturbing curBlocks!
-      if (round === 1 && iters >= 3 && basinBestCount <= 120000) {
+      if (round === 1 && iters >= 3 && n <= 1500000 && basinBestCount <= 120000) {
         let midBlocks = splitBlocksOptimal(
           rawView,
           basinBestTokens,
@@ -1505,7 +1504,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
             if (fin.snapped.length > 0) {
               recordCandidate(fin.rToks, fin.rCount, fin.snapped, true);
               let finLeaf = fin;
-              if (basinBestCount <= 120000) {
+              if (n <= 1500000 && basinBestCount <= 120000) {
                 const fin2 = runOneParse(fin.snapped, fin.rToks, fin.rOffs, 0, 3);
                 if (fin2.snapped.length > 0) {
                   recordCandidate(fin2.rToks, fin2.rCount, fin2.snapped, true);
@@ -1517,24 +1516,26 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
                   }
                 }
               }
-              const prn = runOneParse(finLeaf.snapped, finLeaf.rToks, finLeaf.rOffs, 0, 2, 0, true);
-              if (prn.snapped.length > 0) {
-                recordCandidate(prn.rToks, prn.rCount, prn.snapped, true);
-                if (basinBestCount <= 96000) {
-                  const prnEx = runOneParse(prn.snapped, prn.rToks, prn.rOffs, 0, 3);
-                  if (prnEx.snapped.length > 0) {
-                    recordCandidate(prnEx.rToks, prnEx.rCount, prnEx.snapped, true);
+              if (n <= 1500000 || !isPhoto) {
+                const prn = runOneParse(finLeaf.snapped, finLeaf.rToks, finLeaf.rOffs, 0, 2, 0, true);
+                if (prn.snapped.length > 0) {
+                  recordCandidate(prn.rToks, prn.rCount, prn.snapped, true);
+                  if (n <= 1500000 && basinBestCount <= 96000) {
+                    const prnEx = runOneParse(prn.snapped, prn.rToks, prn.rOffs, 0, 3);
+                    if (prnEx.snapped.length > 0) {
+                      recordCandidate(prnEx.rToks, prnEx.rCount, prnEx.snapped, true);
+                    }
                   }
                 }
+                ranFinPrn = true;
               }
-              ranFinPrn = true;
             }
           }
         }
         const bestCopy = basinBestTokens.slice(0, basinBestCount);
         concentrateDistancesInWasm(k, rawView, n, bestCopy, basinBestOff, basinBestCount, basinBestBlocks, rowLen, bpp, 3);
         recordCandidate(bestCopy, basinBestCount, basinBestBlocks, true);
-        if (!ranFinPrn) {
+        if (!ranFinPrn && n <= 1500000) {
           const bestPrn = runOneParse(basinBestBlocks, bestCopy, basinBestOff, 0, 2, 0, true);
           if (bestPrn.snapped.length > 0) {
             recordCandidate(bestPrn.rToks, bestPrn.rCount, bestPrn.snapped, true);
@@ -1548,14 +1549,14 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     const refined = new Set<BasinSeed>();
     refineBasin(basinSeeds[0], multiBlockIters);
     refined.add(basinSeeds[0]);
-    if (basinSeeds.length > 1 && basinSeeds[1].fastBytes <= basinSeeds[0].fastBytes * 1.006 + 64) {
-      refineBasin(basinSeeds[1], seedMode === 'both' ? multiBlockIters : Math.max(2, multiBlockIters - 1));
+    if (n <= 1500000 && basinSeeds.length > 1 && basinSeeds[1].fastBytes <= basinSeeds[0].fastBytes * 1.006 + 64) {
+      refineBasin(basinSeeds[1], Math.max(2, multiBlockIters - 1));
       refined.add(basinSeeds[1]);
     }
-    if (seedMode === 'both') {
+    if (n <= 1500000 && seedMode === 'both') {
       const otherBasin = basinSeeds.find((s) => s.basin !== basinSeeds[0].basin && !refined.has(s));
       if (otherBasin && otherBasin.fastBytes <= basinSeeds[0].fastBytes * 1.008 + 64) {
-        refineBasin(otherBasin, multiBlockIters);
+        refineBasin(otherBasin, Math.max(2, multiBlockIters - 1));
       }
     }
   }

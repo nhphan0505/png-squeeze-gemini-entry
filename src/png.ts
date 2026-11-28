@@ -1,4 +1,4 @@
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 export const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -416,7 +416,35 @@ export function extractCandidateForms(width: number, height: number, rgba: Uint8
   if (grey && opaque && !tooMany && colourMap.size > 24 && colourMap.size <= 250 && n <= 2000000) {
     const shadowForm = buildCCMultiHubShadowForm(width, height, samples);
     if (shadowForm !== null) {
-      forms.push(shadowForm);
+      const quickBest = (s: Uint8Array): number => {
+        const rowLen = width + 1;
+        const r0 = new Uint8Array(height * rowLen);
+        const r2 = new Uint8Array(height * rowLen);
+        for (let y = 0; y < height; y++) {
+          const sOff = y * width;
+          const dOff = y * rowLen + 1;
+          r0[y * rowLen] = 0;
+          r0.set(s.subarray(sOff, sOff + width), dOff);
+          r2[y * rowLen] = y === 0 ? 0 : 2;
+          if (y === 0) {
+            r2.set(s.subarray(0, width), 1);
+          } else {
+            const pOff = (y - 1) * width;
+            for (let x = 0; x < width; x++) r2[dOff + x] = (s[sOff + x] - s[pOff + x]) & 0xff;
+          }
+        }
+        const b0 = deflateSync(r0, { level: 5, memLevel: 8 }).length;
+        const b2 = deflateSync(r2, { level: 5, memLevel: 8 }).length;
+        return b0 < b2 ? b0 : b2;
+      };
+      const baseEst = quickBest(samples) + chunkOverhead;
+      const shadEst = quickBest(shadowForm.samples) + shadowForm.chunkOverhead;
+      if (shadEst + 2048 < baseEst) {
+        return [shadowForm];
+      }
+      if (shadEst < baseEst + 256) {
+        forms.push(shadowForm);
+      }
     }
   }
 
