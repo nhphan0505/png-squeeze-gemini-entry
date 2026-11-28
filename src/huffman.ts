@@ -679,8 +679,20 @@ function repairHeaderRleKraftExact(
   const hlit = seed.hlit;
   const hdist = seed.hdist;
 
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < 1; pass++) {
     let changed = false;
+
+    const tryCandidate = (): boolean => {
+      const fastCand = encodeBestHeaderFromLengths(litFreq, distFreq, ll, dl, false);
+      if (fastCand.totalBits > best.totalBits + 4) return false;
+      const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
+      if (cand.totalBits < best.totalBits) {
+        best = cand;
+        changed = true;
+        return true;
+      }
+      return false;
+    };
 
     // 1a. Down-swap u: lu -> lu - 1, isolated donor v: lu - 1 -> lu
     for (let u = 0; u < hlit; u++) {
@@ -706,11 +718,7 @@ function repairHeaderRleKraftExact(
 
       ll[u] = targetL;
       ll[bestV] = lu;
-      const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
-      if (cand.totalBits < best.totalBits) {
-        best = cand;
-        changed = true;
-      } else {
+      if (!tryCandidate()) {
         ll[u] = lu;
         ll[bestV] = targetL;
       }
@@ -738,11 +746,7 @@ function repairHeaderRleKraftExact(
 
       ll[u] = targetL;
       ll[bestV] = lu;
-      const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
-      if (cand.totalBits < best.totalBits) {
-        best = cand;
-        changed = true;
-      } else {
+      if (!tryCandidate()) {
         ll[u] = lu;
         ll[bestV] = targetL;
       }
@@ -779,17 +783,13 @@ function repairHeaderRleKraftExact(
 
       ll[hole] = targetL;
       ll[bestV] = targetL;
-      const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
-      if (cand.totalBits < best.totalBits) {
-        best = cand;
-        changed = true;
-      } else {
+      if (!tryCandidate()) {
         ll[hole] = 0;
         ll[bestV] = donorL;
       }
     }
 
-    // 2b. Kraft 2-Wide 0-Hole Bridge: [L, 0, 0, L] -> [L, L, L, L] via donor L-2 -> L-1 (2^{-(L-2)} = 2^{-(L-1)} + 2^{-L} + 2^{-L})
+    // 2b. Kraft 2-Wide 0-Hole Bridge: [L, 0, 0, L] -> [L, L, L, L] via donor L-2 -> L-1
     for (let hole = 1; hole + 2 < hlit; hole++) {
       if (ll[hole] !== 0 || ll[hole + 1] !== 0 || litFreq[hole] !== 0 || litFreq[hole + 1] !== 0) continue;
       const targetL = ll[hole - 1];
@@ -810,18 +810,14 @@ function repairHeaderRleKraftExact(
       ll[hole] = targetL;
       ll[hole + 1] = targetL;
       ll[bestV] = donorL + 1;
-      const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
-      if (cand.totalBits < best.totalBits) {
-        best = cand;
-        changed = true;
-      } else {
+      if (!tryCandidate()) {
         ll[hole] = 0;
         ll[hole + 1] = 0;
         ll[bestV] = donorL;
       }
     }
 
-    // 3. Distance tree equal-pair swap & 0-hole bridge
+    // 3. Distance tree equal-pair swap
     if (hdist >= 3) {
       for (let u = 0; u < hdist; u++) {
         const lu = dl[u];
@@ -841,11 +837,7 @@ function repairHeaderRleKraftExact(
         if (bestV === -1 || bestVf - distFreq[u] > 12) continue;
         dl[u] = targetL;
         dl[bestV] = lu;
-        const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl.slice(), true);
-        if (cand.totalBits < best.totalBits) {
-          best = cand;
-          changed = true;
-        } else {
+        if (!tryCandidate()) {
           dl[u] = lu;
           dl[bestV] = targetL;
         }

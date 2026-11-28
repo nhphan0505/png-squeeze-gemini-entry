@@ -1306,7 +1306,7 @@ export function findBestFilterPlans(
     const seedPlan = useFixed0Seed ? fixedPlans[0] : scored[0].plan;
     const f3Pol =
       bpp === 4
-        ? polishPlanSoftShadowDictZlib(height, rowLen, seedPlan, exactUpMask, [8, 4, 2], 6, 3, 5)
+        ? polishPlanSoftShadowDictZlib(height, rowLen, seedPlan, exactUpMask, [8, 4, 2, 1], 6, 3, 5)
         : polishPlanSoftShadowDictZlib(height, rowLen, seedPlan, exactUpMask, [4, 2, 1], 6, 4, 6);
     if (!arraysEqual(f3Pol, seedPlan)) {
       const bF3 = evalUiFull(f3Pol, evalLv);

@@ -1213,10 +1213,10 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   const basinSeeds: BasinSeed[] = [];
   const basinsToRun = seedMode === 'fixed' ? [0] : seedMode === 'chunked' ? [1] : [0, 1];
 
-  const beamFor = (cnt: number) => (bpp > 1 && !isPhoto && cnt <= 36000 ? 36 : 18);
+  const beamFor = (cnt: number) => (cnt <= 36000 ? 8 : 6);
 
   const pushSplitSeed = (basinId: number, tokSrc: Uint32Array, offSrc: Uint32Array, count: number) => {
-    const splitChunks = count > 36000 ? 96 : 72;
+    const splitChunks = count > 36000 ? 72 : 60;
     const tokCopy = tokSrc.slice(0, count);
     const offCopy = offSrc.slice(0, count + 1);
     let blocks = splitBlocksOptimal(rawView, tokCopy, offCopy, count, splitHintBytes, splitChunks, beamFor(count));
@@ -1342,12 +1342,6 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       return new Uint8Array(measureZlibExactBytes(rawView, p.tokens, blocks, false));
     }
     pushSplitSeed(basin, p.tokens, p.tokRawOff, p.count);
-    if (midExactSnap !== null) {
-      pushSplitSeed(basin, midExactSnap.tokens, midExactSnap.rawOff, midExactSnap.count);
-    }
-    if (smoothedSnap !== null) {
-      pushSplitSeed(basin, smoothedSnap.tokens, smoothedSnap.rawOff, smoothedSnap.count);
-    }
   }
 
   basinSeeds.sort((a, b) => a.fastBytes - b.fastBytes);
@@ -1563,8 +1557,9 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
 
   let bestIdx = 0;
   let bestExact = measureZlibExactBytes(rawView, topCands[0].toks, topCands[0].blks, true);
-  for (let i = 1; i < topCands.length; i++) {
-    if (topCands[i].fastB <= topCands[0].fastB + 32) {
+  const exactCheckCount = Math.min(4, topCands.length);
+  for (let i = 1; i < exactCheckCount; i++) {
+    if (topCands[i].fastB <= topCands[0].fastB + 20) {
       const ex = measureZlibExactBytes(rawView, topCands[i].toks, topCands[i].blks, true);
       if (ex < bestExact) {
         bestExact = ex;
@@ -1574,35 +1569,64 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   }
   const win = topCands[bestIdx];
 
-  // Post-Zopfli Exact-Header Adjacent-Block Merge Check (under full Kraft-repaired Dynamic Huffman headers)
+  // Cached O(M) Post-Zopfli Exact-Header Adjacent-Block Merge Check (replaces O(M^3) full-stream recomputation!)
   if (win.blks.length >= 2) {
-    let curBlks = win.blks.slice();
-    let curEx = bestExact;
+    const exactSingleBlkBits = (bk: LzBlockSlice): number => {
+      blkLit.fill(0);
+      blkDist.fill(0);
+      let pos = bk.rawStart;
+      for (let t = bk.tokenStart; t < bk.tokenEnd; t++) {
+        const tok = win.toks[t];
+        const d = tok >>> 16;
+        if (d === 0) blkLit[rawView[pos++]]++;
+        else {
+          const len = tok & 0xffff;
+          blkLit[257 + LEN_CODE[len]]++;
+          blkDist[DIST_CODE[d]]++;
+          pos += len;
+        }
+      }
+      blkLit[256] = 1;
+      const dynB = buildDynamicBlockSpec(blkLit, blkDist, true).totalBits;
+      const fixB = computeFixedBlockBits(blkLit, blkDist);
+      const rawLen = bk.rawEnd - bk.rawStart;
+      const numStored = Math.max(1, Math.ceil(rawLen / 65535));
+      const storedB = 4 + 32 + rawLen * 8 + (numStored - 1) * 40;
+      return Math.min(dynB, fixB, storedB);
+    };
+
+    const curBlks = win.blks.slice();
+    const blkBits = curBlks.map((b) => exactSingleBlkBits(b));
+    let totalBits = blkBits.reduce((s, x) => s + x, 0);
     let merged = true;
     while (merged && curBlks.length >= 2) {
       merged = false;
       for (let m = 0; m < curBlks.length - 1; m++) {
-        const trial = [
-          ...curBlks.slice(0, m),
-          {
-            tokenStart: curBlks[m].tokenStart,
-            tokenEnd: curBlks[m + 1].tokenEnd,
-            rawStart: curBlks[m].rawStart,
-            rawEnd: curBlks[m + 1].rawEnd,
-          },
-          ...curBlks.slice(m + 2),
-        ];
-        const ex = measureZlibExactBytes(rawView, win.toks, trial, true);
-        if (ex < curEx) {
-          curEx = ex;
-          curBlks = trial;
-          bestExact = ex;
+        const combBlk: LzBlockSlice = {
+          tokenStart: curBlks[m].tokenStart,
+          tokenEnd: curBlks[m + 1].tokenEnd,
+          rawStart: curBlks[m].rawStart,
+          rawEnd: curBlks[m + 1].rawEnd,
+        };
+        const combB = exactSingleBlkBits(combBlk);
+        const oldPairB = blkBits[m] + blkBits[m + 1];
+        const newTotal = totalBits - oldPairB + combB;
+        if (Math.ceil(newTotal / 8) < Math.ceil(totalBits / 8) || combB < oldPairB) {
+          curBlks.splice(m, 2, combBlk);
+          blkBits.splice(m, 2, combB);
+          totalBits = newTotal;
           merged = true;
           break;
         }
       }
     }
-    win.blks = curBlks;
+    if (curBlks.length !== win.blks.length) {
+      const candEx = measureZlibExactBytes(rawView, win.toks, curBlks, true);
+      if (candEx <= bestExact) {
+        bestExact = candEx;
+        win.blks = curBlks;
+      }
+    }
   }
 
   // Exact Token-Invariant Post-Zopfli Palette Permutation with Transition-Exact Pinning!

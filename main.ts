@@ -225,11 +225,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
     n,
     isClean1Bpp
       ? {
-          btSteps: isSmallPalette ? 1024 : fin.form.colourType === 3 ? 640 : 768,
-          runSteps: isSmallPalette ? 128 : 96,
+          btSteps: isSmallPalette ? 512 : 384,
+          runSteps: isSmallPalette ? 80 : 64,
           seedMode: isSmallPalette ? 'both' : 'fixed',
-          basinIters: isSmallPalette ? 5 : 3,
-          multiBlockIters: isSmallPalette ? 4 : 3,
+          basinIters: 3,
+          multiBlockIters: 3,
           postSplitReparse: true,
           splitHintBytes,
           rowLen,
@@ -239,12 +239,12 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
         }
       : isDensePhoto
         ? {
-            btSteps: isHeavyPhoto ? 112 : 160,
-            runSteps: isHeavyPhoto ? 32 : 40,
+            btSteps: isHeavyPhoto ? 96 : 128,
+            runSteps: 32,
             seedMode: bpp > 1 ? 'chunked' : 'fixed',
             basinIters: 2,
             multiBlockIters: isHeavyPhoto ? 1 : 2,
-            postSplitReparse: !isHeavyPhoto,
+            postSplitReparse: false,
             splitHintBytes,
             rowLen,
             bpp,
@@ -252,11 +252,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
           }
         : fin.isPhoto
           ? {
-              btSteps: bpp === 1 ? 512 : 240,
-              runSteps: bpp === 1 ? 80 : 56,
+              btSteps: bpp === 1 ? 320 : 176,
+              runSteps: bpp === 1 ? 64 : 48,
               seedMode: bpp > 1 ? 'chunked' : 'fixed',
-              basinIters: bpp === 1 ? 4 : 2,
-              multiBlockIters: bpp === 1 ? 3 : 3,
+              basinIters: bpp === 1 ? 3 : 2,
+              multiBlockIters: bpp === 1 ? 2 : 2,
               postSplitReparse: true,
               splitHintBytes,
               rowLen,
@@ -264,11 +264,11 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
               isPhoto: true,
             }
           : {
-              btSteps: fin.estTotalBytes <= 95000 ? 384 : 240,
-              runSteps: fin.estTotalBytes <= 95000 ? 80 : 56,
+              btSteps: fin.estTotalBytes <= 95000 ? 224 : 176,
+              runSteps: fin.estTotalBytes <= 95000 ? 56 : 48,
               seedMode: fin.planName.startsWith('uiViterbi') ? 'chunked' : 'fixed',
-              basinIters: fin.estTotalBytes <= 95000 ? 3 : bpp === 3 ? 3 : 2,
-              multiBlockIters: fin.estTotalBytes <= 95000 ? 3 : 3,
+              basinIters: 2,
+              multiBlockIters: 2,
               postSplitReparse: true,
               splitHintBytes,
               rowLen,
