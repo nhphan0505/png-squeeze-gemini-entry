@@ -205,6 +205,7 @@ export interface ColourForm {
   plte: Uint8Array | null;
   trns: Uint8Array | null;
   chunkOverhead: number;
+  baseSamples?: Uint8Array;
 }
 
 export function buildPngFile(
@@ -411,5 +412,277 @@ export function extractCandidateForms(width: number, height: number, rgba: Uint8
     trns,
     chunkOverhead,
   });
+
+  if (grey && opaque && !tooMany && colourMap.size > 24 && colourMap.size <= 250 && n <= 2000000) {
+    const shadowForm = buildCCMultiHubShadowForm(width, height, samples);
+    if (shadowForm !== null) {
+      forms.push(shadowForm);
+    }
+  }
+
   return forms;
+}
+
+function buildCCMultiHubShadowForm(width: number, height: number, g: Uint8Array): ColourForm | null {
+  const n = width * height;
+  const freq = new Uint32Array(256);
+  for (let i = 0; i < n; i++) freq[g[i]]++;
+
+  const active: number[] = [];
+  for (let c = 0; c < 256; c++) {
+    if (freq[c] > 0) active.push(c);
+  }
+  if (active.length >= 252 || active.length <= 24) return null;
+
+  const flatRunPx = new Uint32Array(256);
+  const adj = new Uint32Array(256 * 256);
+  for (let y = 0; y < height; y++) {
+    let run = 1;
+    const rOff = y * width;
+    for (let x = 0; x < width; x++) {
+      const u = g[rOff + x];
+      if (x > 0) {
+        const l = g[rOff + x - 1];
+        if (u === l) {
+          run++;
+          if (run >= 6) flatRunPx[u]++;
+        } else {
+          run = 1;
+          adj[u * 256 + l] += 2;
+          adj[l * 256 + u] += 2;
+        }
+      }
+      if (y > 0) {
+        const up = g[rOff - width + x];
+        if (u !== up) {
+          adj[u * 256 + up] += 1;
+          adj[up * 256 + u] += 1;
+        }
+      }
+    }
+  }
+
+  const bgList: Array<{ B: number; jumpSum: number }> = [];
+  for (let B = 0; B < 256; B++) {
+    if (flatRunPx[B] < 3000) continue;
+    let jumpSum = 0;
+    for (let c = 0; c < 256; c++) {
+      if (Math.abs(c - B) >= 12) jumpSum += adj[B * 256 + c];
+    }
+    if (jumpSum >= 2500) bgList.push({ B, jumpSum });
+  }
+  bgList.sort((a, b) => b.jumpSum - a.jumpSum || a.B - b.B);
+  if (bgList.length === 0) return null;
+
+  const plteCols = active.slice();
+  const baseIdx = new Int32Array(256).fill(-1);
+  for (let i = 0; i < active.length; i++) baseIdx[active[i]] = i;
+
+  const usedB = new Uint8Array(256);
+  const hubBlocks: Array<{ B: number; startIdx: number; seq: number[] }> = [];
+
+  for (const { B } of bgList.slice(0, 6)) {
+    if (usedB[B]) continue;
+    const candArms: Array<{ F: number; arm: number[]; w: number }> = [];
+    for (let F = 0; F < 256; F++) {
+      if (Math.abs(F - B) < 16 || freq[F] < 60 || flatRunPx[B] < flatRunPx[F]) continue;
+      if (adj[B * 256 + F] < 120) continue;
+      const mids: number[] = [];
+      for (let k = 1; k <= 3; k++) {
+        const t = Math.round(B + ((F - B) * k) / 4);
+        let bestC = -1;
+        let bestS = 0;
+        for (let d = -2; d <= 2; d++) {
+          const c = t + d;
+          if (c < 0 || c > 255 || freq[c] === 0 || c === B || c === F || mids.includes(c)) continue;
+          const prev = mids.length === 0 ? B : mids[mids.length - 1];
+          if (adj[c * 256 + prev] === 0 && adj[c * 256 + B] === 0) continue;
+          const s = adj[c * 256 + B] + adj[c * 256 + F] + adj[c * 256 + prev];
+          if (s > bestS) {
+            bestS = s;
+            bestC = c;
+          }
+        }
+        if (bestC !== -1 && bestS >= 100) mids.push(bestC);
+      }
+      const seq = [B, ...mids, F];
+      let w = 0;
+      for (let i = 0; i < seq.length; i++) {
+        for (let j = i + 1; j < seq.length; j++) {
+          if (Math.abs(seq[i] - seq[j]) >= 12) w += adj[seq[i] * 256 + seq[j]];
+        }
+      }
+      if (w >= 1800) candArms.push({ F, arm: [...mids, F], w });
+    }
+    for (let L = 0; L < 256; L++) {
+      if (Math.abs(L - B) >= 8 && adj[B * 256 + L] >= 1500 && !candArms.some((a) => a.arm.includes(L))) {
+        candArms.push({ F: L, arm: [L], w: adj[B * 256 + L] * 1.2 });
+      }
+    }
+    candArms.sort((a, b) => b.w - a.w || a.F - b.F);
+    if (candArms.length === 0) continue;
+    const a1 = candArms[0];
+    let a2: { F: number; arm: number[]; w: number } | null = null;
+    for (let j = 1; j < candArms.length; j++) {
+      if (candArms[j].arm.every((x) => !a1.arm.includes(x))) {
+        a2 = candArms[j];
+        break;
+      }
+    }
+    const seq = a2 ? [...a2.arm.slice().reverse(), B, ...a1.arm] : [B, ...a1.arm];
+    if (plteCols.length + seq.length <= 256) {
+      const startIdx = plteCols.length;
+      for (const c of seq) plteCols.push(c);
+      hubBlocks.push({ B, startIdx, seq });
+      usedB[B] = 1;
+    }
+  }
+  if (hubBlocks.length === 0) return null;
+
+  const cands: number[][] = Array.from({ length: 256 }, () => []);
+  for (let idx = 0; idx < plteCols.length; idx++) cands[plteCols[idx]].push(idx);
+
+  const stepCost = new Float32Array(512);
+  for (let d = -255; d <= 255; d++) {
+    const ad = Math.abs(d);
+    stepCost[d + 256] =
+      ad === 0 ? 0 : ad === 1 ? 1.0 : ad === 2 ? 1.45 : ad === 3 ? 1.85 : ad === 4 ? 2.2 : 5.2 + 1.25 * Math.log2(ad);
+  }
+
+  const compId = new Int32Array(n).fill(-1);
+  const compCol: number[] = [];
+  const compSize: number[] = [];
+  const compSpanY: number[] = [];
+  const q = new Int32Array(n);
+  let numC = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (compId[i] !== -1) continue;
+    const col = g[i];
+    const cid = numC++;
+    compId[i] = cid;
+    let head = 0;
+    let tail = 0;
+    let minY = height;
+    let maxY = 0;
+    q[tail++] = i;
+    while (head < tail) {
+      const u = q[head++];
+      const uy = (u / width) | 0;
+      const ux = u - uy * width;
+      if (uy < minY) minY = uy;
+      if (uy > maxY) maxY = uy;
+      if (ux > 0 && compId[u - 1] === -1 && g[u - 1] === col) {
+        compId[u - 1] = cid;
+        q[tail++] = u - 1;
+      }
+      if (ux + 1 < width && compId[u + 1] === -1 && g[u + 1] === col) {
+        compId[u + 1] = cid;
+        q[tail++] = u + 1;
+      }
+      if (uy > 0 && compId[u - width] === -1 && g[u - width] === col) {
+        compId[u - width] = cid;
+        q[tail++] = u - width;
+      }
+      if (uy + 1 < height && compId[u + width] === -1 && g[u + width] === col) {
+        compId[u + width] = cid;
+        q[tail++] = u + width;
+      }
+    }
+    compCol.push(col);
+    compSize.push(tail);
+    compSpanY.push(maxY - minY);
+  }
+
+  const compPick = new Uint8Array(numC);
+  for (let c = 0; c < numC; c++) compPick[c] = baseIdx[compCol[c]];
+
+  const hubIdxOfB = new Int32Array(256).fill(-1);
+  for (const hb of hubBlocks) {
+    hubIdxOfB[hb.B] = hb.startIdx + hb.seq.indexOf(hb.B);
+  }
+  for (let c = 0; c < numC; c++) {
+    const hIdx = hubIdxOfB[compCol[c]];
+    if (hIdx !== -1 && compSize[c] >= 500 && compSpanY[c] >= 4) {
+      compPick[c] = hIdx;
+    }
+  }
+
+  const adjList: Array<Map<number, number>> = Array.from({ length: numC }, () => new Map<number, number>());
+  for (let y = 0; y < height; y++) {
+    const rOff = y * width;
+    for (let x = 0; x < width; x++) {
+      const ca = compId[rOff + x];
+      if (x > 0) {
+        const cb = compId[rOff + x - 1];
+        if (ca !== cb) {
+          if (cands[compCol[ca]].length > 1) adjList[ca].set(cb, (adjList[ca].get(cb) ?? 0) + 1);
+          if (cands[compCol[cb]].length > 1) adjList[cb].set(ca, (adjList[cb].get(ca) ?? 0) + 1);
+        }
+      }
+      if (y > 0) {
+        const cb = compId[rOff - width + x];
+        if (ca !== cb) {
+          if (cands[compCol[ca]].length > 1) adjList[ca].set(cb, (adjList[ca].get(cb) ?? 0) + 1);
+          if (cands[compCol[cb]].length > 1) adjList[cb].set(ca, (adjList[cb].get(ca) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  const multiCCs: number[] = [];
+  for (let c = 0; c < numC; c++) {
+    if (cands[compCol[c]].length > 1) multiCCs.push(c);
+  }
+  multiCCs.sort((a, b) => compSize[b] - compSize[a] || a - b);
+
+  for (let iter = 0; iter < 6; iter++) {
+    let changed = 0;
+    for (const c of multiCCs) {
+      const opts = cands[compCol[c]];
+      const nb = adjList[c];
+      let bestP = compPick[c];
+      let bestCost = 1e30;
+      for (let i = 0; i < opts.length; i++) {
+        const p = opts[i];
+        let cost = 0;
+        for (const [nc, w] of nb.entries()) {
+          cost += w * stepCost[p - compPick[nc] + 256];
+        }
+        if (cost < bestCost - 1e-6) {
+          bestCost = cost;
+          bestP = p;
+        }
+      }
+      if (bestP !== compPick[c]) {
+        compPick[c] = bestP;
+        changed++;
+      }
+    }
+    if (changed === 0) break;
+  }
+
+  const idxMap = new Uint8Array(n);
+  const baseSamples = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    idxMap[i] = compPick[compId[i]];
+    baseSamples[i] = baseIdx[g[i]];
+  }
+  const plte = new Uint8Array(plteCols.length * 3);
+  for (let i = 0; i < plteCols.length; i++) {
+    plte[i * 3] = plteCols[i];
+    plte[i * 3 + 1] = plteCols[i];
+    plte[i * 3 + 2] = plteCols[i];
+  }
+  const chunkOverhead = 8 + 25 + (12 + plte.length) + 12 + 12;
+  return {
+    name: 'ct3-cc-shadow',
+    colourType: 3,
+    bpp: 1,
+    samples: idxMap,
+    plte,
+    trns: null,
+    chunkOverhead,
+    baseSamples,
+  };
 }

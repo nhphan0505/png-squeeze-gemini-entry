@@ -21,6 +21,7 @@ import {
   COST_TABLES_BASE,
   DIST_FREQ_OUT_BASE,
   getWasmKernels,
+  IS_PHOTO_PARAM_BASE,
   LIT_FREQ_OUT_BASE,
   RAW_BASE,
   ROW_LEN_PARAM_BASE,
@@ -207,16 +208,16 @@ function exactSliceBits(
   return Math.min(dynBits, fixBits, storedBits);
 }
 
-function detectTokenJsdPeaks(
+function detectTokenJsdPeaksForWindow(
   raw: Uint8Array,
   tokens: Uint32Array,
   tokRawOff: Uint32Array,
   tokCount: number,
-  maxPeaks: number,
-): number[] {
-  const W = 128;
+  W: number,
+  minGain: number,
+): Array<{ tokIdx: number; g: number }> {
   const numW = Math.floor(tokCount / W);
-  if (numW < 6 || maxPeaks <= 0) return [];
+  if (numW < 6) return [];
 
   const bins = new Uint16Array(numW * 16);
   const sums = new Uint16Array(numW);
@@ -264,19 +265,31 @@ function detectTokenJsdPeaks(
     div[w] = gain;
   }
 
-  const cands: Array<{ w: number; g: number }> = [];
+  const cands: Array<{ tokIdx: number; g: number }> = [];
   for (let w = 2; w <= numW - 2; w++) {
     const g = div[w];
-    if (g > 16 && g > div[w - 1] && g >= div[w + 1]) {
-      cands.push({ w, g });
+    if (g > minGain && g > div[w - 1] && g >= div[w + 1]) {
+      cands.push({ tokIdx: w * W, g });
     }
   }
-  cands.sort((a, b) => b.g - a.g || a.w - b.w);
+  return cands;
+}
+
+function detectTokenJsdPeaks(
+  raw: Uint8Array,
+  tokens: Uint32Array,
+  tokRawOff: Uint32Array,
+  tokCount: number,
+  maxPeaks: number,
+): number[] {
+  if (maxPeaks <= 0) return [];
+  const coarse = detectTokenJsdPeaksForWindow(raw, tokens, tokRawOff, tokCount, 128, 16);
+  coarse.sort((a, b) => b.g - a.g || a.tokIdx - b.tokIdx);
 
   const chosen: number[] = [];
-  for (const item of cands) {
+  for (const item of coarse) {
     if (chosen.length >= maxPeaks) break;
-    const tokIdx = item.w * W;
+    const tokIdx = item.tokIdx;
     let tooClose = false;
     for (let j = 0; j < chosen.length; j++) {
       if (Math.abs(chosen[j] - tokIdx) < 192) {
@@ -285,6 +298,27 @@ function detectTokenJsdPeaks(
       }
     }
     if (!tooClose) chosen.push(tokIdx);
+  }
+
+  if (tokCount >= 45000 && tokCount <= 96000) {
+    const fine = detectTokenJsdPeaksForWindow(raw, tokens, tokRawOff, tokCount, 48, 14);
+    fine.sort((a, b) => b.g - a.g || a.tokIdx - b.tokIdx);
+    let added = 0;
+    for (const item of fine) {
+      if (added >= 16) break;
+      const tokIdx = item.tokIdx;
+      let tooClose = false;
+      for (let j = 0; j < chosen.length; j++) {
+        if (Math.abs(chosen[j] - tokIdx) < 96) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (!tooClose) {
+        chosen.push(tokIdx);
+        added++;
+      }
+    }
   }
   return chosen;
 }
@@ -434,6 +468,7 @@ export function splitBlocksOptimal(
   tokCount: number,
   splitHintBytes: readonly number[] = [],
   maxChunks = 96,
+  topBeam = 18,
 ): LzBlockSlice[] {
   if (tokCount <= 384) {
     return [{ tokenStart: 0, tokenEnd: tokCount, rawStart: 0, rawEnd: raw.length }];
@@ -503,7 +538,7 @@ export function splitBlocksOptimal(
     prefFixed[k + 1] = fixB;
   }
 
-  const TOP_BEAM = 18;
+  const TOP_BEAM = topBeam;
   const estDp = new Float64Array(K + 1);
   const topPreds: number[][] = Array.from({ length: K + 1 }, () => []);
   const topA = new Int32Array(TOP_BEAM);
@@ -1029,6 +1064,62 @@ function concentrateDistancesInWasm(
     if (chg === 0) break;
   }
 
+  // Exact-guarded singleton & tail-HDIST distance pruning pass
+  if (tokCount <= 96000) {
+    const midBackup = wasmToks.slice();
+    const midBytes = measureZlibExactBytes(raw, wasmToks, blocks);
+    let anyPrune = false;
+    for (let b = 0; b < numBlks; b++) {
+      const bk = blocks[b];
+      lf.fill(0);
+      df.fill(0);
+      for (let t = bk.tokenStart; t < bk.tokenEnd; t++) {
+        const c = wasmToks[t];
+        const d = c >>> 16;
+        if (d === 0) lf[raw[wasmOffs[t]]]++;
+        else {
+          lf[257 + LEN_CODE[c & 0xffff]]++;
+          df[DIST_CODE[d]]++;
+        }
+      }
+      lf[256] = 1;
+      const spec = buildDynamicBlockSpec(lf, df, false);
+      const fixB = computeFixedBlockBits(lf, df);
+      const dcBase = (BLK_DCOST_BASE >> 2) + b * 32;
+      const dfBase = (BLK_DFREQ_BASE >> 2) + b * 32;
+      if (fixB <= spec.totalBits) {
+        k.i32[dcBase] = -1;
+      } else {
+        for (let dc = 0; dc < 30; dc++) {
+          const isTail = dc === spec.hdist - 1;
+          const tax = df[dc] === 1 ? (isTail ? 4 : 2) : df[dc] === 2 && isTail ? 2 : 0;
+          if (tax > 0) anyPrune = true;
+          k.i32[dcBase + dc] = (spec.distLengths[dc] > 0 ? spec.distLengths[dc] + tax : 18) + DIST_EXTRA[dc];
+          k.i32[dfBase + dc] = df[dc];
+        }
+        let canImpMask = 0;
+        for (let dc = 0; dc < 30; dc++) {
+          const c = k.i32[dcBase + dc];
+          const f2 = df[dc] * 2;
+          for (let odc = 0; odc < 30; odc++) {
+            if (odc === dc) continue;
+            const oc = k.i32[dcBase + odc];
+            if (oc < c || (oc === c && df[odc] > f2)) {
+              canImpMask |= 1 << dc;
+              break;
+            }
+          }
+        }
+        k.i32[dcBase + 30] = canImpMask;
+      }
+    }
+    if (anyPrune && k.reselectDistances(n, tokCount, numBlks, rowLen) > 0) {
+      if (measureZlibExactBytes(raw, wasmToks, blocks) > midBytes) {
+        wasmToks.set(midBackup);
+      }
+    }
+  }
+
   if (tokens.byteOffset !== TOKENS_BASE) {
     tokens.subarray(0, tokCount).set(wasmToks);
   }
@@ -1080,6 +1171,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   // 1. Precompute Alias-Free 64K-Ring 256K-BT3 + HEAD4 + Dual-Stride + rowLen Pareto Matches & PREV3/PREV4 Chains ONCE!
   k.i32[ROW_LEN_PARAM_BASE >> 2] = rowLen;
   k.i32[BPP_PARAM_BASE >> 2] = bpp;
+  k.i32[IS_PHOTO_PARAM_BASE >> 2] = isPhoto ? 1 : 0;
   k.findAllMatches(n, btSteps, runSteps);
   if (!opts.fastScreenOnly) {
     k.buildDistanceChains(n);
@@ -1100,10 +1192,10 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         return;
       }
     }
-    if (topCands.length < 10 || fastB < topCands[topCands.length - 1].fastB) {
+    if (topCands.length < 14 || fastB < topCands[topCands.length - 1].fastB) {
       topCands.push({ fastB, cnt, blks, toks: toks.slice(0, cnt) });
       topCands.sort((a, b) => a.fastB - b.fastB);
-      if (topCands.length > 10) topCands.pop();
+      if (topCands.length > 14) topCands.pop();
     }
   };
 
@@ -1111,6 +1203,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   const blkDist = new Uint32Array(30);
 
   interface BasinSeed {
+    basin: number;
     blocks: LzBlockSlice[];
     tokens: Uint32Array;
     rawOff: Uint32Array;
@@ -1118,23 +1211,27 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
     fastBytes: number;
   }
   const basinSeeds: BasinSeed[] = [];
-  const basinsToRun = seedMode === 'fixed' ? [0] : seedMode === 'chunked' ? [1] : [0, 1];
+  const basinsToRun =
+    seedMode === 'fixed' ? [0] : seedMode === 'chunked' ? [1] : n <= 1000000 && !opts.fastScreenOnly ? [0, 1, 2] : [0, 1];
 
-  const pushSplitSeed = (tokSrc: Uint32Array, offSrc: Uint32Array, count: number) => {
+  const beamFor = (cnt: number) => (bpp > 1 && !isPhoto && cnt <= 36000 ? 36 : 18);
+
+  const pushSplitSeed = (basinId: number, tokSrc: Uint32Array, offSrc: Uint32Array, count: number) => {
     const splitChunks = count > 36000 ? 96 : 72;
     const tokCopy = tokSrc.slice(0, count);
     const offCopy = offSrc.slice(0, count + 1);
-    let blocks = splitBlocksOptimal(rawView, tokCopy, offCopy, count, splitHintBytes, splitChunks);
+    let blocks = splitBlocksOptimal(rawView, tokCopy, offCopy, count, splitHintBytes, splitChunks, beamFor(count));
     blocks = refineBlocksRecursive(rawView, tokCopy, offCopy, blocks);
     concentrateDistancesInWasm(k, rawView, n, tokCopy, offCopy, count, blocks, rowLen, bpp, 2);
     const fastBytes = measureZlibExactBytes(rawView, tokCopy, blocks, false);
     recordCandidate(tokCopy, count, blocks, true);
-    basinSeeds.push({ blocks, tokens: tokCopy, rawOff: offCopy, count, fastBytes });
+    basinSeeds.push({ basin: basinId, blocks, tokens: tokCopy, rawOff: offCopy, count, fastBytes });
   };
 
   for (const basin of basinsToRun) {
     let parsed: ParsedTokens | null = null;
     let smoothedSnap: { tokens: Uint32Array; rawOff: Uint32Array; count: number } | null = null;
+    let midExactSnap: { tokens: Uint32Array; rawOff: Uint32Array; count: number } | null = null;
 
     if (basin === 0) {
       k.i32[BLOCK_STARTS_BASE >> 2] = 0;
@@ -1146,6 +1243,12 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         parsed = extractTokensWasm(k, n);
         if (it === 1 && basinIters >= 3 && !opts.fastScreenOnly) {
           smoothedSnap = {
+            tokens: parsed.tokens.slice(0, parsed.count),
+            rawOff: parsed.tokRawOff.slice(0, parsed.count + 1),
+            count: parsed.count,
+          };
+        } else if (it === 3 && basinIters >= 6 && !opts.fastScreenOnly) {
+          midExactSnap = {
             tokens: parsed.tokens.slice(0, parsed.count),
             rawOff: parsed.tokRawOff.slice(0, parsed.count + 1),
             count: parsed.count,
@@ -1183,7 +1286,8 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         }
       }
     } else {
-      const seedBlocks = Math.min(32, Math.max(1, Math.round(n / 98304)));
+      const targetChunk = basin === 2 ? 38400 : 98304;
+      const seedBlocks = Math.min(32, Math.max(1, Math.round(n / targetChunk)));
       const chunkBytes = Math.ceil(n / seedBlocks);
       const shortDist = new Uint32Array(30);
       for (let d = 0; d < 30; d++) shortDist[d] = Math.max(1, Math.floor(8192 / ((d + 1) * (d + 2))));
@@ -1199,10 +1303,17 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         setEntropyCostTable(k.i32, m, blkLit, shortDist, 0.75);
       }
 
-      const b1Iters = Math.min(basinIters, 2);
+      const b1Iters = basinIters >= 5 ? 3 : Math.min(basinIters, 2);
       for (let it = 0; it < b1Iters; it++) {
         k.optimalParseBackward(n, seedBlocks);
         parsed = extractTokensWasm(k, n);
+        if (it === 1 && b1Iters >= 3 && !opts.fastScreenOnly) {
+          smoothedSnap = {
+            tokens: parsed.tokens.slice(0, parsed.count),
+            rawOff: parsed.tokRawOff.slice(0, parsed.count + 1),
+            count: parsed.count,
+          };
+        }
         if (it < b1Iters - 1) {
           let tIdx = 0;
           for (let m = 0; m < seedBlocks; m++) {
@@ -1219,7 +1330,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
               }
               tIdx++;
             }
-            setEntropyCostTable(k.i32, m, blkLit, blkDist, 0.35);
+            setEntropyCostTable(k.i32, m, blkLit, blkDist, it === 0 ? 0.35 : 0.08);
           }
         }
       }
@@ -1231,9 +1342,12 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       collapseBlockRunStrides(rawView, p.tokens, p.tokRawOff, blocks, bpp);
       return new Uint8Array(measureZlibExactBytes(rawView, p.tokens, blocks, false));
     }
-    pushSplitSeed(p.tokens, p.tokRawOff, p.count);
+    pushSplitSeed(basin, p.tokens, p.tokRawOff, p.count);
+    if (midExactSnap !== null) {
+      pushSplitSeed(basin, midExactSnap.tokens, midExactSnap.rawOff, midExactSnap.count);
+    }
     if (smoothedSnap !== null) {
-      pushSplitSeed(smoothedSnap.tokens, smoothedSnap.rawOff, smoothedSnap.count);
+      pushSplitSeed(basin, smoothedSnap.tokens, smoothedSnap.rawOff, smoothedSnap.count);
     }
   }
 
@@ -1350,6 +1464,23 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         }
       }
 
+      // Mid-Basin Pass-2b Re-Split: record intermediate specialized block split into candidate pool without perturbing curBlocks!
+      if (round === 1 && iters >= 3 && basinBestCount <= 120000) {
+        let midBlocks = splitBlocksOptimal(
+          rawView,
+          basinBestTokens,
+          basinBestOff,
+          basinBestCount,
+          splitHintBytes,
+          basinBestCount > 36000 ? 96 : 72,
+          beamFor(basinBestCount),
+        );
+        midBlocks = refineBlocksRecursive(rawView, basinBestTokens, basinBestOff, midBlocks);
+        const midCopy = basinBestTokens.slice(0, basinBestCount);
+        concentrateDistancesInWasm(k, rawView, n, midCopy, basinBestOff, basinBestCount, midBlocks, rowLen, bpp, 2);
+        recordCandidate(midCopy, basinBestCount, midBlocks, false);
+      }
+
       if (round === iters - 1) {
         let reSplitBlocks = splitBlocksOptimal(
           rawView,
@@ -1357,7 +1488,8 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
           basinBestOff,
           basinBestCount,
           splitHintBytes,
-          basinBestCount > 36000 ? 96 : 72,
+          basinBestCount > 240000 ? 64 : basinBestCount > 36000 ? 96 : 72,
+          beamFor(basinBestCount),
         );
         reSplitBlocks = refineBlocksRecursive(rawView, basinBestTokens, basinBestOff, reSplitBlocks);
         const splitCopy = basinBestTokens.slice(0, basinBestCount);
@@ -1372,9 +1504,28 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
             const fin = runOneParse(reSplitBlocks, splitCopy, basinBestOff, 0, 3);
             if (fin.snapped.length > 0) {
               recordCandidate(fin.rToks, fin.rCount, fin.snapped, true);
-              const prn = runOneParse(fin.snapped, fin.rToks, fin.rOffs, 0, 2, 0, true);
+              let finLeaf = fin;
+              if (basinBestCount <= 120000) {
+                const fin2 = runOneParse(fin.snapped, fin.rToks, fin.rOffs, 0, 3);
+                if (fin2.snapped.length > 0) {
+                  recordCandidate(fin2.rToks, fin2.rCount, fin2.snapped, true);
+                  if (
+                    measureZlibExactBytes(rawView, fin2.rToks, fin2.snapped, false) <=
+                    measureZlibExactBytes(rawView, fin.rToks, fin.snapped, false)
+                  ) {
+                    finLeaf = fin2;
+                  }
+                }
+              }
+              const prn = runOneParse(finLeaf.snapped, finLeaf.rToks, finLeaf.rOffs, 0, 2, 0, true);
               if (prn.snapped.length > 0) {
                 recordCandidate(prn.rToks, prn.rCount, prn.snapped, true);
+                if (basinBestCount <= 96000) {
+                  const prnEx = runOneParse(prn.snapped, prn.rToks, prn.rOffs, 0, 3);
+                  if (prnEx.snapped.length > 0) {
+                    recordCandidate(prnEx.rToks, prnEx.rCount, prnEx.snapped, true);
+                  }
+                }
               }
               ranFinPrn = true;
             }
@@ -1394,20 +1545,25 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   };
 
   if (multiBlockIters > 0 && basinSeeds.length > 0) {
+    const refined = new Set<BasinSeed>();
     refineBasin(basinSeeds[0], multiBlockIters);
-    if (
-      seedMode === 'both' &&
-      basinSeeds.length > 1 &&
-      basinSeeds[1].fastBytes <= basinSeeds[0].fastBytes * 1.003 + 48
-    ) {
-      refineBasin(basinSeeds[1], Math.max(2, multiBlockIters - 1));
+    refined.add(basinSeeds[0]);
+    if (basinSeeds.length > 1 && basinSeeds[1].fastBytes <= basinSeeds[0].fastBytes * 1.006 + 64) {
+      refineBasin(basinSeeds[1], seedMode === 'both' ? multiBlockIters : Math.max(2, multiBlockIters - 1));
+      refined.add(basinSeeds[1]);
+    }
+    if (seedMode === 'both') {
+      const otherBasin = basinSeeds.find((s) => s.basin !== basinSeeds[0].basin && !refined.has(s));
+      if (otherBasin && otherBasin.fastBytes <= basinSeeds[0].fastBytes * 1.008 + 64) {
+        refineBasin(otherBasin, multiBlockIters);
+      }
     }
   }
 
   let bestIdx = 0;
   let bestExact = measureZlibExactBytes(rawView, topCands[0].toks, topCands[0].blks, true);
   for (let i = 1; i < topCands.length; i++) {
-    if (topCands[i].fastB <= topCands[0].fastB + 24) {
+    if (topCands[i].fastB <= topCands[0].fastB + 32) {
       const ex = measureZlibExactBytes(rawView, topCands[i].toks, topCands[i].blks, true);
       if (ex < bestExact) {
         bestExact = ex;
@@ -1417,21 +1573,65 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
   }
   const win = topCands[bestIdx];
 
-  // Exact Token-Invariant Post-Zopfli Palette Permutation (minimizes Dynamic Huffman header RLE across all blocks!)
+  // Post-Zopfli Exact-Header Adjacent-Block Merge Check (under full Kraft-repaired Dynamic Huffman headers)
+  if (win.blks.length >= 2) {
+    let curBlks = win.blks.slice();
+    let curEx = bestExact;
+    let merged = true;
+    while (merged && curBlks.length >= 2) {
+      merged = false;
+      for (let m = 0; m < curBlks.length - 1; m++) {
+        const trial = [
+          ...curBlks.slice(0, m),
+          {
+            tokenStart: curBlks[m].tokenStart,
+            tokenEnd: curBlks[m + 1].tokenEnd,
+            rawStart: curBlks[m].rawStart,
+            rawEnd: curBlks[m + 1].rawEnd,
+          },
+          ...curBlks.slice(m + 2),
+        ];
+        const ex = measureZlibExactBytes(rawView, win.toks, trial, true);
+        if (ex < curEx) {
+          curEx = ex;
+          curBlks = trial;
+          bestExact = ex;
+          merged = true;
+          break;
+        }
+      }
+    }
+    win.blks = curBlks;
+  }
+
+  // Exact Token-Invariant Post-Zopfli Palette Permutation with Transition-Exact Pinning!
   if (opts.palettePostOpt) {
     const { plte, samples, trnsLen, plan, exactUpMask, width, height } = opts.palettePostOpt;
     const P = Math.floor(plte.length / 3);
     const pinned = new Uint8Array(256);
     for (let i = 0; i < trnsLen; i++) pinned[i] = 1;
     pinned[0] = 1;
+    const rLen = width + 1;
     for (let y = 0; y < height; y++) {
-      pinned[plan[y]] = 1;
-      if (plan[y] !== 0 && !(plan[y] === 2 && exactUpMask[y] === 1)) {
+      const ft = plan[y];
+      pinned[ft] = 1;
+      if (ft !== 0 && !(ft === 2 && exactUpMask[y] === 1)) {
         const r0 = y * width;
-        for (let x = 0; x < width; x++) pinned[samples[r0 + x]] = 1;
-        if (y > 0) {
-          const rp = (y - 1) * width;
-          for (let x = 0; x < width; x++) pinned[samples[rp + x]] = 1;
+        const rawRow = y * rLen + 1;
+        for (let x = 0; x < width; x++) {
+          const cur = samples[r0 + x];
+          const a = x > 0 ? samples[r0 + x - 1] : 0;
+          const b = y > 0 ? samples[r0 - width + x] : 0;
+          const c = x > 0 && y > 0 ? samples[r0 - width + x - 1] : 0;
+          const flat =
+            ft === 1 ? cur === a : ft === 2 ? cur === b : ft === 3 ? cur === a && cur === b : cur === a && cur === b && cur === c;
+          if (!flat) {
+            pinned[cur] = 1;
+            pinned[rawView[rawRow + x]] = 1;
+            if (ft === 1 || ft === 3 || ft === 4) pinned[a] = 1;
+            if (ft === 2 || ft === 3 || ft === 4) pinned[b] = 1;
+            if (ft === 4) pinned[c] = 1;
+          }
         }
       }
     }
@@ -1443,6 +1643,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       const B = win.blks.length;
       const dynCombs: Uint8Array[] = [];
       const dynOrigLL: Uint8Array[] = [];
+      const dynWeights: number[] = [];
       const origL = new Uint32Array(286);
       const origD = new Uint32Array(30);
       for (let b = 0; b < B; b++) {
@@ -1463,13 +1664,15 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
         }
         origL[256] = 1;
         const spec = buildDynamicBlockSpec(origL, origD, true);
+        const rawSpec = buildDynamicBlockSpec(origL, origD, false);
         const fixB = computeFixedBlockBits(origL, origD);
         if (spec.totalBits < fixB) {
-          const comb = new Uint8Array(spec.hlit + spec.hdist);
-          comb.set(spec.litLenLengths.subarray(0, spec.hlit), 0);
-          comb.set(spec.distLengths.subarray(0, spec.hdist), spec.hlit);
+          const comb = new Uint8Array(rawSpec.hlit + rawSpec.hdist);
+          comb.set(rawSpec.litLenLengths.subarray(0, rawSpec.hlit), 0);
+          comb.set(rawSpec.distLengths.subarray(0, rawSpec.hdist), rawSpec.hlit);
           dynCombs.push(comb);
-          dynOrigLL.push(spec.litLenLengths.slice(0, 256));
+          dynOrigLL.push(rawSpec.litLenLengths.slice(0, 256));
+          dynWeights.push(bk.tokenEnd - bk.tokenStart);
         }
       }
       if (dynCombs.length > 0) {
@@ -1487,17 +1690,83 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
           }
           return tot;
         };
-        const perm = freeSyms.slice();
+
+        // Construct fast O(F log F) & O(F^2 * D) multi-block RLE clustering seeds
+        const domOrder = Array.from({ length: D }, (_, idx) => idx).sort((a, b) => dynWeights[b] - dynWeights[a]);
+        const lexSeed = [...freeSyms].sort((a, b) => {
+          for (let kIdx = 0; kIdx < D; kIdx++) {
+            const d = domOrder[kIdx];
+            const diff = dynOrigLL[d][a] - dynOrigLL[d][b];
+            if (diff !== 0) return diff;
+          }
+          return a - b;
+        });
+        // Zero-last seed: ascending active code lengths next to ll[0], and unused 0-lengths at P-1 merging into [P..255] code-18 run!
+        const zeroLastSeed = [...freeSyms].sort((a, b) => {
+          for (let kIdx = 0; kIdx < D; kIdx++) {
+            const d = domOrder[kIdx];
+            const la = dynOrigLL[d][a] === 0 ? 99 : dynOrigLL[d][a];
+            const lb = dynOrigLL[d][b] === 0 ? 99 : dynOrigLL[d][b];
+            if (la !== lb) return la - lb;
+          }
+          return a - b;
+        });
+
+        // Slot-aware greedy nearest-neighbor permutation minimizing code-length transitions across all Dynamic blocks
+        const nnSeed: number[] = [];
+        const used = new Uint8Array(256);
+        const workCombs = dynCombs.map((c) => c.slice());
+        for (let slotIdx = 0; slotIdx < F; slotIdx++) {
+          const targetSlot = freeSyms[slotIdx];
+          const nextPinned = slotIdx + 1 < F && freeSyms[slotIdx + 1] === targetSlot + 1 ? -1 : targetSlot + 1;
+          let bestSym = -1;
+          let bestPen = 1e9;
+          for (let cIdx = 0; cIdx < F; cIdx++) {
+            const candSym = lexSeed[cIdx];
+            if (used[candSym]) continue;
+            let pen = 0;
+            for (let d = 0; d < D; d++) {
+              const l = dynOrigLL[d][candSym];
+              if (targetSlot > 0 && workCombs[d][targetSlot - 1] !== l) pen += l === 0 ? 2 : 3;
+              if (nextPinned >= 0 && nextPinned < workCombs[d].length && workCombs[d][nextPinned] !== l) {
+                pen += l === 0 ? 2 : 3;
+              }
+            }
+            if (pen < bestPen) {
+              bestPen = pen;
+              bestSym = candSym;
+              if (pen === 0) break;
+            }
+          }
+          used[bestSym] = 1;
+          nnSeed.push(bestSym);
+          for (let d = 0; d < D; d++) workCombs[d][targetSlot] = dynOrigLL[d][bestSym];
+        }
+
+        let perm = freeSyms.slice();
         const baseBits = evalPermBits(perm);
         let bestBits = baseBits;
-        let improved = true;
-        while (improved) {
-          improved = false;
-          for (let i = 0; i < F - 1; i++) {
-            for (let j = i + 1; j < F; j++) {
+        for (const candSeed of [lexSeed, zeroLastSeed, nnSeed]) {
+          const b = evalPermBits(candSeed);
+          if (b < bestBits) {
+            bestBits = b;
+            perm = candSeed.slice();
+          }
+        }
+
+        // Bounded hill-climb: full swaps+insertions for small palettes (F <= 44), fast windowed local search for large palettes (F > 44)
+        let evalBudget = F <= 44 ? 6000 : 2000;
+        const maxPasses = F <= 44 ? 3 : 2;
+        const winSpan = F <= 44 ? F : 20;
+        for (let pass = 0; pass < maxPasses && evalBudget > 0; pass++) {
+          let improved = false;
+          for (let i = 0; i < F - 1 && evalBudget > 0; i++) {
+            const jLim = Math.min(F, i + winSpan);
+            for (let j = i + 1; j < jLim && evalBudget > 0; j++) {
               const tmp = perm[i];
               perm[i] = perm[j];
               perm[j] = tmp;
+              evalBudget--;
               const b = evalPermBits(perm);
               if (b < bestBits) {
                 bestBits = b;
@@ -1508,34 +1777,39 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
               }
             }
           }
-          for (let i = 0; i < F; i++) {
-            const val = perm[i];
-            for (let j = 0; j < F; j++) {
-              if (j === i) continue;
-              if (j < i) {
-                for (let kIdx = i; kIdx > j; kIdx--) perm[kIdx] = perm[kIdx - 1];
-                perm[j] = val;
-              } else {
-                for (let kIdx = i; kIdx < j; kIdx++) perm[kIdx] = perm[kIdx + 1];
-                perm[j] = val;
-              }
-              const b = evalPermBits(perm);
-              if (b < bestBits) {
-                bestBits = b;
-                improved = true;
-                break;
-              } else {
+          if (F <= 44 && evalBudget > 0) {
+            for (let i = 0; i < F && evalBudget > 0; i++) {
+              const val = perm[i];
+              for (let j = 0; j < F && evalBudget > 0; j++) {
+                if (j === i) continue;
                 if (j < i) {
-                  for (let kIdx = j; kIdx < i; kIdx++) perm[kIdx] = perm[kIdx + 1];
-                  perm[i] = val;
+                  for (let kIdx = i; kIdx > j; kIdx--) perm[kIdx] = perm[kIdx - 1];
+                  perm[j] = val;
                 } else {
-                  for (let kIdx = j; kIdx > i; kIdx--) perm[kIdx] = perm[kIdx - 1];
-                  perm[i] = val;
+                  for (let kIdx = i; kIdx < j; kIdx++) perm[kIdx] = perm[kIdx + 1];
+                  perm[j] = val;
+                }
+                evalBudget--;
+                const b = evalPermBits(perm);
+                if (b < bestBits) {
+                  bestBits = b;
+                  improved = true;
+                  break;
+                } else {
+                  if (j < i) {
+                    for (let kIdx = j; kIdx < i; kIdx++) perm[kIdx] = perm[kIdx + 1];
+                    perm[i] = val;
+                  } else {
+                    for (let kIdx = j; kIdx > i; kIdx--) perm[kIdx] = perm[kIdx - 1];
+                    perm[i] = val;
+                  }
                 }
               }
             }
           }
+          if (!improved) break;
         }
+
         if (bestBits < baseBits) {
           const oldToNew = new Uint8Array(256);
           for (let i = 0; i < 256; i++) oldToNew[i] = i;
@@ -1543,7 +1817,6 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
             oldToNew[perm[i]] = freeSyms[i];
           }
           const rawBackup = rawView.slice();
-          const rLen = width + 1;
           for (let y = 0; y < height; y++) {
             if (plan[y] === 0) {
               const rOff = y * rLen + 1;

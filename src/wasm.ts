@@ -1,14 +1,13 @@
 import { DIST_CODE, LEN_BASE, LEN_CODE, LEN_EXTRA } from './huffman.ts';
 
-// WASM Linear Memory Map (3424 pages = 224,395,264 bytes = 214.0 MiB, well within 512 MB cap)
-export const WASM_PAGES = 3424;
+// WASM Linear Memory Map (3552 pages = 232,783,872 bytes = 222.0 MiB, well within 512 MB cap)
+export const WASM_PAGES = 3552;
 export const MAX_WASM_RAW_BYTES = 4320000;
 export const MAX_WASM_HEIGHT = 65535;
 
 export const SAMPLES_BASE = 0x0000000;        // 4.25 MiB (4,456,448 B): raw samples
 export const FILT_BASE = 0x0440000;           // 21.25 MiB (22,282,240 B = 5 * 4.25 MiB): 5 pre-filtered planes (zero overlap!)
 export const RAW_BASE = 0x1980000;            // 4.25 MiB (4,456,448 B): active filtered stream + 512 zero guard bytes
-export const HEAD3_BASE = 0x1dc0000;          // 1.0 MiB: 262,144 * i32 (Unified 18-bit BT3 roots for len 3..258)
 export const BT_LEFT_BASE = 0x1ec0000;        // 256 KiB: 65,536 * i32 (alias-free ring for dist 1..32,768)
 export const BT_RIGHT_BASE = 0x1f00000;       // 256 KiB: 65,536 * i32 (alias-free ring for dist 1..32,768)
 export const CHAIN_RUN_BASE = 0x1f60000;      // 256 KiB: 65,536 * i32 (alias-free Run+Transition hash chains)
@@ -19,6 +18,7 @@ export const LEN_CODE_LUT_BASE = 0x1fa8100;   // 260 bytes
 export const LEN_END_LUT_BASE = 0x1fa8220;    // 32 * i32
 export const LEN_BASE_LUT_BASE = 0x1fa82a0;   // 32 * i32
 export const BLOCK_STARTS_BASE = 0x1fa8320;   // 128 * i32
+export const IS_PHOTO_PARAM_BASE = 0x1fa85f4; // 1 * i32 (1 = photo-dominant, 0 = UI/hybrid)
 export const BPP_PARAM_BASE = 0x1fa85f8;      // 1 * i32 (bpp parameter for dual d=1/d=bpp & bpp-streak handling)
 export const ROW_LEN_PARAM_BASE = 0x1fa85fc;  // 1 * i32 (rowLen parameter for findAllMatches vertical probing)
 export const LEN_ST_OFF_LUT_BASE = 0x1fa8600; // 32 * i32
@@ -26,7 +26,7 @@ export const FILTER_PLAN_BASE = 0x1fa9000;    // 65,536 bytes (supports height u
 export const COST_TABLES_BASE = 0x1fba000;    // 64 blocks * 1280 bytes = 81,920 bytes (ends 0x1fce000)
 
 export const ST_RING_BASE = 0x1fd0000;        // 20 KiB: 5 levels * 1024 * i32 Double-Mirrored Sparse Table RMQ
-export const SCRATCH_PAIRS_BASE = 0x1fd6000;  // 512 * i32 (BT3 + HEAD4 + rowLen candidates)
+export const SCRATCH_PAIRS_BASE = 0x1fd6000;  // 512 * i32 (HC3 + BT4 + PREV4 + rowLen candidates)
 export const SCRATCH_RUN_BASE = 0x1fd6800;    // 512 * i32 (Run-hash candidates for run-start merge)
 export const BLK_END_TOK_BASE = 0x1fd7000;    // 128 * i32 (block end token indices for reselectDistances)
 export const BLK_DCOST_BASE = 0x1fd7200;      // 64 * 32 * i32 (per-block distance code bit costs)
@@ -41,11 +41,12 @@ export const MAX_MATCH_PAIRS = 20970000;
 
 export const TOKENS_BASE = 0x9100000;         // 4,325,376 * u32 (~16.5 MiB packed tokens)
 export const TOK_OFF_BASE = 0xa180000;        // 4,325,376 * u32 (~16.5 MiB token byte offsets)
-export const HEAD4_BASE = 0xb200000;          // 1.0 MiB: 262,144 * i32 (18-bit 4-byte hash heads)
 export const PREV3_BASE = 0xb300000;          // 4,325,376 * i32 (~16.5 MiB flat 3-byte backward chain)
 export const PREV4_BASE = 0xc380000;          // 4,325,376 * i32 (~16.5 MiB flat 4-byte backward chain, ends 0xd400000)
-export const HEAD_RUN_BASE = 0xd400000;       // 1.0 MiB: 262,144 * i32 (18-bit 2-byte-transition Run hash heads, ends 0xd500000)
-export const HEAD_RUN1_BASE = 0xd500000;      // 1.0 MiB: 262,144 * i32 (18-bit O(1) 1-byte-transition Run heads, ends 0xd600000)
+export const HEAD3_BASE = 0xd600000;          // 2.0 MiB: 524,288 * i32 (19-bit 3-byte hash heads, ends 0xd800000)
+export const HEAD4_BASE = 0xd800000;          // 2.0 MiB: 524,288 * i32 (19-bit 4-byte BT4/PREV4 heads, ends 0xda00000)
+export const HEAD_RUN_BASE = 0xda00000;       // 2.0 MiB: 524,288 * i32 (19-bit 2-byte-transition Run heads, ends 0xdc00000)
+export const HEAD_RUN1_BASE = 0xdc00000;      // 2.0 MiB: 524,288 * i32 (19-bit O(1) 1-byte-transition Run heads, ends 0xde00000)
 
 const I32 = 0x7f;
 const I64 = 0x7e;
@@ -350,8 +351,7 @@ function buildWasmBytes(): Uint8Array {
               ...OP.get(27), ...OP.i32_const(0xffff), ...OP.i32_and, ...OP.set(18), // l
               ...OP.get(19), ...OP.get(42), ...OP.i32_eq,
               ...OP.get(19), ...OP.i32_const(1), ...OP.i32_eq,
-              ...OP.get(19), ...OP.get(37), ...OP.i32_eq, ...OP.i32_or,
-              ...OP.get(18), ...OP.get(21), ...OP.i32_ge_s, ...OP.i32_and,
+              ...OP.get(18), ...OP.get(21), ...OP.i32_gt_s, ...OP.i32_and,
               ...OP.i32_or,
               ...OP.if_(VOID),
                 ...OP.i32_const(1), ...OP.set(34),
@@ -393,12 +393,12 @@ function buildWasmBytes(): Uint8Array {
     ...OP.end,
   ];
 
-  const fnFindAllMatches = encodeFuncBody([[40, I32]], [
-    // Initialize HEAD3 (1,048,576 B), HEAD4 (1,048,576 B), HEAD_RUN (1,048,576 B), and HEAD_RUN1 (1,048,576 B) with -1 (0xff)
-    ...OP.i32_const(HEAD3_BASE), ...OP.i32_const(0xff), ...OP.i32_const(1048576), ...OP.mem_fill,
-    ...OP.i32_const(HEAD4_BASE), ...OP.i32_const(0xff), ...OP.i32_const(1048576), ...OP.mem_fill,
-    ...OP.i32_const(HEAD_RUN_BASE), ...OP.i32_const(0xff), ...OP.i32_const(1048576), ...OP.mem_fill,
-    ...OP.i32_const(HEAD_RUN1_BASE), ...OP.i32_const(0xff), ...OP.i32_const(1048576), ...OP.mem_fill,
+  const fnFindAllMatches = encodeFuncBody([[42, I32]], [
+    // Initialize 19-bit (524,288-entry = 2,097,152 B) HEAD3, HEAD4, HEAD_RUN, and HEAD_RUN1 with -1 (0xff)
+    ...OP.i32_const(HEAD3_BASE), ...OP.i32_const(0xff), ...OP.i32_const(2097152), ...OP.mem_fill,
+    ...OP.i32_const(HEAD4_BASE), ...OP.i32_const(0xff), ...OP.i32_const(2097152), ...OP.mem_fill,
+    ...OP.i32_const(HEAD_RUN_BASE), ...OP.i32_const(0xff), ...OP.i32_const(2097152), ...OP.mem_fill,
+    ...OP.i32_const(HEAD_RUN1_BASE), ...OP.i32_const(0xff), ...OP.i32_const(2097152), ...OP.mem_fill,
 
     ...OP.i32_const(0), ...OP.set(3),  // pairIdx = 0
     ...OP.i32_const(0), ...OP.set(4),  // i = 0
@@ -429,7 +429,7 @@ function buildWasmBytes(): Uint8Array {
         ...OP.if_(VOID),
           ...OP.i32_const(RAW_BASE), ...OP.get(4), ...OP.i32_add, ...OP.set(6), // rawPtr
 
-          // Maintain O(1) amortized runStart (38) & runEnd (7)
+          // 1. Maintain O(1) amortized period-1 runStart (38) & runEnd (7)
           ...OP.get(4), ...OP.get(7), ...OP.i32_ge_s,
           ...OP.if_(VOID),
             ...OP.get(4), ...OP.set(38),
@@ -447,42 +447,89 @@ function buildWasmBytes(): Uint8Array {
           ...OP.get(8), ...OP.get(5), ...OP.i32_lt_s,
           ...OP.select, ...OP.set(8),
 
-          // isRunInterior = (i > runStart && fRunLen >= 4)
+          // isRun1Interior = (i > runStart && fRunLen >= 4)
           ...OP.get(4), ...OP.get(38), ...OP.i32_gt_s,
           ...OP.get(8), ...OP.i32_const(4), ...OP.i32_ge_s,
           ...OP.i32_and, ...OP.set(9),
 
-          ...OP.get(9),
+          // 2. Maintain O(1) amortized period-bpp bppRunStart (39), bppRunEnd (40), bppRunLen (43) when bpp > 1 && !isRun1Interior
+          ...OP.i32_const(0), ...OP.set(43), // bppRunLen = 0
+          ...OP.i32_const(0), ...OP.set(44), // isBpp258Interior = 0
+          ...OP.get(9), ...OP.i32_eqz,
+          ...OP.get(37), ...OP.i32_const(1), ...OP.i32_gt_s,
+          ...OP.i32_and,
           ...OP.if_(VOID),
-            // === CASE 1: RUN INTERIOR (dist=1 and optional dist=bpp give fRunLen immediately; do NOT pollute BT3!) ===
-            ...OP.i32_const(MATCH_PAIRS_BASE), ...OP.get(3), ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_add,
-            ...OP.i32_const(1 << 16), ...OP.get(8), ...OP.i32_or,
-            ...OP.i32_store(0),
-            ...OP.get(3), ...OP.i32_const(1), ...OP.i32_add, ...OP.set(3),
+            ...OP.get(4), ...OP.get(40), ...OP.i32_ge_s,
+            ...OP.if_(VOID),
+              ...OP.get(4), ...OP.get(37), ...OP.i32_add, ...OP.i32_const(3), ...OP.i32_add, ...OP.get(0), ...OP.i32_le_s,
+              ...OP.if_(VOID),
+                ...OP.get(6), ...OP.get(37), ...OP.i32_add, ...OP.tee(20),
+                ...OP.i32_load16_u(0, 0), ...OP.get(6), ...OP.i32_load16_u(0, 0), ...OP.i32_eq,
+                ...OP.if_(VOID),
+                  ...OP.get(20), ...OP.i32_load8_u(2), ...OP.get(6), ...OP.i32_load8_u(2), ...OP.i32_eq,
+                  ...OP.if_(VOID),
+                    ...OP.get(4), ...OP.set(39),
+                    ...OP.get(4), ...OP.get(37), ...OP.i32_add,
+                    ...OP.get(6), ...OP.get(20), ...OP.i32_const(3),
+                    ...OP.get(0), ...OP.get(4), ...OP.i32_sub, ...OP.get(37), ...OP.i32_sub,
+                    ...OP.call(0),
+                    ...OP.i32_add, ...OP.set(40),
+                  ...OP.end,
+                ...OP.end,
+              ...OP.end,
+            ...OP.end,
+            ...OP.get(40), ...OP.get(4), ...OP.i32_gt_s,
+            ...OP.if_(VOID),
+              ...OP.get(40), ...OP.get(4), ...OP.i32_sub, ...OP.tee(43),
+              ...OP.get(5),
+              ...OP.get(43), ...OP.get(5), ...OP.i32_lt_s,
+              ...OP.select, ...OP.set(43),
+              ...OP.get(4), ...OP.get(39), ...OP.i32_sub, ...OP.get(37), ...OP.i32_ge_s,
+              ...OP.get(40), ...OP.get(4), ...OP.i32_sub, ...OP.i32_const(262), ...OP.i32_ge_s,
+              ...OP.i32_and, ...OP.set(44),
+            ...OP.end,
+          ...OP.end,
 
-            // Emit equal-length (bpp, fRunLen) pair when bpp > 1 && i - runStart >= bpp
-            ...OP.get(37), ...OP.i32_const(1), ...OP.i32_gt_s,
-            ...OP.get(4), ...OP.get(38), ...OP.i32_sub, ...OP.get(37), ...OP.i32_ge_s,
-            ...OP.i32_and,
+          ...OP.get(9), ...OP.get(44), ...OP.i32_or,
+          ...OP.if_(VOID),
+            // === CASE 1: PERIOD-1 RUN INTERIOR OR PERIOD-BPP 258-STREAK INTERIOR ===
+            ...OP.get(9),
             ...OP.if_(VOID),
               ...OP.i32_const(MATCH_PAIRS_BASE), ...OP.get(3), ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_add,
-              ...OP.get(37), ...OP.i32_const(16), ...OP.i32_shl, ...OP.get(8), ...OP.i32_or,
+              ...OP.i32_const(1 << 16), ...OP.get(8), ...OP.i32_or,
               ...OP.i32_store(0),
               ...OP.get(3), ...OP.i32_const(1), ...OP.i32_add, ...OP.set(3),
+
+              ...OP.get(37), ...OP.i32_const(1), ...OP.i32_gt_s,
+              ...OP.get(4), ...OP.get(38), ...OP.i32_sub, ...OP.get(37), ...OP.i32_ge_s,
+              ...OP.i32_and,
+              ...OP.if_(VOID),
+                ...OP.i32_const(MATCH_PAIRS_BASE), ...OP.get(3), ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_add,
+                ...OP.get(37), ...OP.i32_const(16), ...OP.i32_shl, ...OP.get(8), ...OP.i32_or,
+                ...OP.i32_store(0),
+                ...OP.get(3), ...OP.i32_const(1), ...OP.i32_add, ...OP.set(3),
+              ...OP.end,
+              ...OP.get(8), ...OP.set(44), // actRunLen = fRunLen
+            ...OP.else_,
+              ...OP.i32_const(MATCH_PAIRS_BASE), ...OP.get(3), ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_add,
+              ...OP.get(37), ...OP.i32_const(16), ...OP.i32_shl, ...OP.i32_const(258), ...OP.i32_or,
+              ...OP.i32_store(0),
+              ...OP.get(3), ...OP.i32_const(1), ...OP.i32_add, ...OP.set(3),
+              ...OP.i32_const(258), ...OP.set(44), // actRunLen = 258 (>= maxLen, skips HEAD_RUN)
             ...OP.end,
 
-            // If fRunLen < maxLen, probe O(1) HEAD_RUN1 (+1 byte) then 256K-bucket 2-byte HEAD_RUN chain (>= +2 bytes)
-            ...OP.get(8), ...OP.get(5), ...OP.i32_lt_s,
+            // If actRunLen < maxLen, probe O(1) HEAD_RUN1 (+1 byte) then 512K-bucket 2-byte HEAD_RUN chain (>= +2 bytes)
+            ...OP.get(44), ...OP.get(5), ...OP.i32_lt_s,
             ...OP.if_(VOID),
-              ...OP.get(8), ...OP.set(21), // bestLen = fRunLen
+              ...OP.get(44), ...OP.set(21), // bestLen = actRunLen
               ...OP.i32_const(0), ...OP.set(26), // lastRunDist = 0
 
-              // 1. O(1) direct head lookup in HEAD_RUN1 for closest (fRunLen + 1) match
-              ...OP.get(8), ...OP.i32_const(16), ...OP.i32_shl,
+              // 1. O(1) direct head lookup in HEAD_RUN1 for closest (actRunLen + 1) match
+              ...OP.get(44), ...OP.i32_const(16), ...OP.i32_shl,
               ...OP.get(6), ...OP.i32_load8_u(0), ...OP.i32_const(8), ...OP.i32_shl, ...OP.i32_or,
-              ...OP.get(6), ...OP.get(8), ...OP.i32_add, ...OP.i32_load8_u(0), ...OP.i32_or,
+              ...OP.get(6), ...OP.get(44), ...OP.i32_add, ...OP.i32_load8_u(0), ...OP.i32_or,
               ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul,
-              ...OP.i32_const(14), ...OP.i32_shr_u, ...OP.i32_const(2), ...OP.i32_shl,
+              ...OP.i32_const(13), ...OP.i32_shr_u, ...OP.i32_const(2), ...OP.i32_shl,
               ...OP.i32_const(HEAD_RUN1_BASE), ...OP.i32_add, ...OP.tee(10),
               ...OP.i32_load(0), ...OP.set(24), // q1 = *hRun1Off
               ...OP.get(10), ...OP.get(4), ...OP.i32_store(0), // *hRun1Off = i
@@ -511,11 +558,11 @@ function buildWasmBytes(): Uint8Array {
                 ...OP.end,
               ...OP.end,
 
-              // 2. 256K-bucket 2-byte-transition HEAD_RUN chain for deep 32K matches >= fRunLen + 2
-              ...OP.get(8), ...OP.i32_const(8), ...OP.i32_shl, ...OP.get(6), ...OP.i32_load8_u(0), ...OP.i32_or,
-              ...OP.get(6), ...OP.get(8), ...OP.i32_add, ...OP.i32_load16_u(0, 0), ...OP.i32_const(0x27d4eb2d), ...OP.i32_mul,
+              // 2. 512K-bucket 2-byte-transition HEAD_RUN chain for deep 32K matches >= actRunLen + 2
+              ...OP.get(44), ...OP.i32_const(8), ...OP.i32_shl, ...OP.get(6), ...OP.i32_load8_u(0), ...OP.i32_or,
+              ...OP.get(6), ...OP.get(44), ...OP.i32_add, ...OP.i32_load16_u(0, 0), ...OP.i32_const(0x27d4eb2d), ...OP.i32_mul,
               ...OP.i32_xor, ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul,
-              ...OP.i32_const(14), ...OP.i32_shr_u, ...OP.i32_const(2), ...OP.i32_shl,
+              ...OP.i32_const(13), ...OP.i32_shr_u, ...OP.i32_const(2), ...OP.i32_shl,
               ...OP.i32_const(HEAD_RUN_BASE), ...OP.i32_add, ...OP.tee(10),
               ...OP.i32_load(0), ...OP.set(24), // q = *hRunOff
               ...OP.get(10), ...OP.get(4), ...OP.i32_store(0), // *hRunOff = i
@@ -563,153 +610,150 @@ function buildWasmBytes(): Uint8Array {
               ...OP.end,
             ...OP.end,
           ...OP.else_,
-            // Maintain O(1) amortized bppRunStart (39) & bppRunEnd (40) for period-bpp flat runs when bpp > 1
-            ...OP.i32_const(0), ...OP.set(9), // isBpp258Interior = 0
-            ...OP.get(37), ...OP.i32_const(1), ...OP.i32_gt_s,
-            ...OP.if_(VOID),
-              ...OP.get(4), ...OP.get(40), ...OP.i32_ge_s,
-              ...OP.if_(VOID),
-                ...OP.get(4), ...OP.get(37), ...OP.i32_add, ...OP.i32_const(3), ...OP.i32_add, ...OP.get(0), ...OP.i32_le_s,
-                ...OP.if_(VOID),
-                  ...OP.get(6), ...OP.get(37), ...OP.i32_add, ...OP.tee(20),
-                  ...OP.i32_load16_u(0, 0), ...OP.get(6), ...OP.i32_load16_u(0, 0), ...OP.i32_eq,
-                  ...OP.if_(VOID),
-                    ...OP.get(20), ...OP.i32_load8_u(2), ...OP.get(6), ...OP.i32_load8_u(2), ...OP.i32_eq,
-                    ...OP.if_(VOID),
-                      ...OP.get(4), ...OP.set(39),
-                      ...OP.get(4), ...OP.get(37), ...OP.i32_add,
-                      ...OP.get(6), ...OP.get(20), ...OP.i32_const(3),
-                      ...OP.get(0), ...OP.get(4), ...OP.i32_sub, ...OP.get(37), ...OP.i32_sub,
-                      ...OP.call(0),
-                      ...OP.i32_add, ...OP.set(40),
-                    ...OP.end,
-                  ...OP.end,
-                ...OP.end,
-              ...OP.end,
-              // Skip BT3 on deep period-bpp 258-streak interiors while leaving the last 4 positions >= 258 to seed BT3/HEAD4
-              ...OP.get(4), ...OP.get(39), ...OP.i32_sub, ...OP.get(37), ...OP.i32_ge_s,
-              ...OP.get(40), ...OP.get(4), ...OP.i32_sub, ...OP.i32_const(262), ...OP.i32_ge_s,
-              ...OP.i32_and, ...OP.set(9),
-            ...OP.end,
-
-            ...OP.get(9),
-            ...OP.if_(VOID),
-              ...OP.i32_const(MATCH_PAIRS_BASE), ...OP.get(3), ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_add,
-              ...OP.get(37), ...OP.i32_const(16), ...OP.i32_shl, ...OP.i32_const(258), ...OP.i32_or,
-              ...OP.i32_store(0),
-              ...OP.get(3), ...OP.i32_const(1), ...OP.i32_add, ...OP.set(3),
-            ...OP.else_,
-            // === CASE 2: NORMAL POSITION OR RUN-START -> Alias-Free 64K-Ring BT3 + HEAD4 + rowLen (+ symmetric HEAD_RUN if 4 <= fRunLen < maxLen) ===
+            // === CASE 2: NORMAL POSITION OR RUN-START -> HC3 (closest len>=3) + 512K-Bucket BT4 (len 4..258) + PREV4 + k*rowLen ===
             ...OP.i32_const(0), ...OP.set(22), // cntBt = 0
             ...OP.i32_const(2), ...OP.set(21), // bestLen = 2
             ...OP.i32_const(0), ...OP.set(19), // lastDist = 0
             ...OP.i32_const(0), ...OP.set(41), // lastRecordedDist = 0
             ...OP.i32_const(-1), ...OP.set(33), // q4 = -1
 
-            // Maintain 18-bit 4-byte hash chain when maxLen >= 4
-            ...OP.get(5), ...OP.i32_const(4), ...OP.i32_ge_s,
-            ...OP.if_(VOID),
-              ...OP.get(6), ...OP.i32_load(0, 0),
-              ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul, ...OP.i32_const(14), ...OP.i32_shr_u,
-              ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_const(HEAD4_BASE), ...OP.i32_add, ...OP.tee(32),
-              ...OP.i32_load(0), ...OP.set(33), // q4 = *h4Off
-              ...OP.get(32), ...OP.get(4), ...OP.i32_store(0), // *h4Off = i
-              ...OP.get(4), ...OP.i32_const(65535), ...OP.i32_and, ...OP.i32_const(2), ...OP.i32_shl,
-              ...OP.get(33), ...OP.i32_store(PREV4_BASE),
-            ...OP.end,
-
-            // 18-bit 3-byte hash
+            // 2a. 19-bit HC3 chain for exact closest 3-byte match
             ...OP.get(6), ...OP.i32_load16_u(0, 0),
             ...OP.get(6), ...OP.i32_load8_u(2), ...OP.i32_const(16), ...OP.i32_shl, ...OP.i32_or,
-            ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul, ...OP.i32_const(14), ...OP.i32_shr_u,
+            ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul, ...OP.i32_const(13), ...OP.i32_shr_u,
             ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_const(HEAD3_BASE), ...OP.i32_add, ...OP.tee(10),
-            ...OP.i32_load(0), ...OP.set(11), // cur = *hOff
-            ...OP.get(10), ...OP.get(4), ...OP.i32_store(0), // *hOff = i
+            ...OP.i32_load(0), ...OP.set(24), // q3 = *h3Off
+            ...OP.get(10), ...OP.get(4), ...OP.i32_store(0), // *h3Off = i
+            ...OP.get(4), ...OP.i32_const(65535), ...OP.i32_and, ...OP.i32_const(2), ...OP.i32_shl,
+            ...OP.get(24), ...OP.i32_store(PREV3_BASE),
 
-            ...OP.get(4), ...OP.i32_const(65535), ...OP.i32_and, ...OP.i32_const(2), ...OP.i32_shl, ...OP.tee(12),
-            ...OP.i32_const(BT_LEFT_BASE), ...OP.i32_add, ...OP.set(13),
-            ...OP.get(12), ...OP.i32_const(BT_RIGHT_BASE), ...OP.i32_add, ...OP.set(14),
-            ...OP.i32_const(0), ...OP.set(15),
-            ...OP.i32_const(0), ...OP.set(16),
-            ...OP.get(1), ...OP.set(17), // steps = maxBtSteps
-
+            ...OP.i32_const(48), ...OP.set(17), // hc3Steps = 48
             ...OP.block(VOID),
               ...OP.loop(VOID),
-                ...OP.get(11), ...OP.i32_const(0), ...OP.i32_lt_s,
-                ...OP.if_(VOID),
-                  ...OP.get(13), ...OP.i32_const(-1), ...OP.i32_store(0),
-                  ...OP.get(14), ...OP.i32_const(-1), ...OP.i32_store(0),
-                  ...OP.br(2),
-                ...OP.end,
-
-                ...OP.get(4), ...OP.get(11), ...OP.i32_sub, ...OP.tee(19),
-                ...OP.i32_const(32768), ...OP.i32_gt_s,
-                ...OP.get(17), ...OP.i32_const(0), ...OP.i32_le_s,
-                ...OP.i32_or,
-                ...OP.if_(VOID),
-                  ...OP.get(13), ...OP.i32_const(-1), ...OP.i32_store(0),
-                  ...OP.get(14), ...OP.i32_const(-1), ...OP.i32_store(0),
-                  ...OP.br(2),
-                ...OP.end,
-
+                ...OP.get(24), ...OP.i32_const(0), ...OP.i32_lt_s, ...OP.br_if(1),
+                ...OP.get(4), ...OP.get(24), ...OP.i32_sub, ...OP.tee(19),
+                ...OP.i32_const(32768), ...OP.i32_gt_s, ...OP.br_if(1),
+                ...OP.get(17), ...OP.i32_const(0), ...OP.i32_le_s, ...OP.br_if(1),
                 ...OP.get(17), ...OP.i32_const(1), ...OP.i32_sub, ...OP.set(17),
-                ...OP.i32_const(RAW_BASE), ...OP.get(11), ...OP.i32_add, ...OP.set(20),
 
-                ...OP.get(15), ...OP.get(16),
-                ...OP.get(15), ...OP.get(16), ...OP.i32_lt_s,
-                ...OP.select, ...OP.set(18),
-
-                ...OP.get(20), ...OP.get(6), ...OP.get(18), ...OP.get(5), ...OP.call(0),
-                ...OP.tee(18),
-
-                ...OP.get(21), ...OP.i32_gt_s,
+                ...OP.i32_const(RAW_BASE), ...OP.get(24), ...OP.i32_add, ...OP.tee(20),
+                ...OP.i32_load16_u(0, 0), ...OP.get(6), ...OP.i32_load16_u(0, 0), ...OP.i32_eq,
                 ...OP.if_(VOID),
-                  ...OP.get(18), ...OP.set(21),
-                  ...OP.get(19), ...OP.set(41),
-                  ...OP.i32_const(SCRATCH_PAIRS_BASE), ...OP.get(22), ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_add,
-                  ...OP.get(19), ...OP.i32_const(16), ...OP.i32_shl, ...OP.get(18), ...OP.i32_or,
-                  ...OP.i32_store(0),
-                  ...OP.get(22), ...OP.i32_const(1), ...OP.i32_add, ...OP.set(22),
+                  ...OP.get(20), ...OP.i32_load8_u(2), ...OP.get(6), ...OP.i32_load8_u(2), ...OP.i32_eq,
+                  ...OP.if_(VOID),
+                    ...OP.get(20), ...OP.get(6), ...OP.i32_const(3), ...OP.get(5), ...OP.call(0),
+                    ...OP.set(21), // bestLen = len
+                    ...OP.get(19), ...OP.set(41), // lastRecordedDist = dist
+                    ...OP.i32_const(SCRATCH_PAIRS_BASE),
+                    ...OP.get(19), ...OP.i32_const(16), ...OP.i32_shl, ...OP.get(21), ...OP.i32_or,
+                    ...OP.i32_store(0),
+                    ...OP.i32_const(1), ...OP.set(22), // cntBt = 1
+                    ...OP.br(3),
+                  ...OP.end,
                 ...OP.end,
 
-                ...OP.get(11), ...OP.i32_const(65535), ...OP.i32_and, ...OP.i32_const(2), ...OP.i32_shl, ...OP.set(12),
-
-                ...OP.get(18), ...OP.get(5), ...OP.i32_ge_s,
-                ...OP.if_(VOID),
-                  ...OP.get(13),
-                  ...OP.i32_const(BT_LEFT_BASE), ...OP.get(12), ...OP.i32_add, ...OP.i32_load(0),
-                  ...OP.i32_store(0),
-                  ...OP.get(14),
-                  ...OP.i32_const(BT_RIGHT_BASE), ...OP.get(12), ...OP.i32_add, ...OP.i32_load(0),
-                  ...OP.i32_store(0),
-                  ...OP.br(2),
-                ...OP.end,
-
-                ...OP.get(20), ...OP.get(18), ...OP.i32_add, ...OP.i32_load8_u(0),
-                ...OP.get(6), ...OP.get(18), ...OP.i32_add, ...OP.i32_load8_u(0),
-                ...OP.i32_lt_u,
-                ...OP.if_(VOID),
-                  ...OP.get(18), ...OP.set(15),
-                  ...OP.get(13), ...OP.get(11), ...OP.i32_store(0),
-                  ...OP.i32_const(BT_RIGHT_BASE), ...OP.get(12), ...OP.i32_add, ...OP.tee(13),
-                  ...OP.i32_load(0), ...OP.set(11),
-                ...OP.else_,
-                  ...OP.get(18), ...OP.set(16),
-                  ...OP.get(14), ...OP.get(11), ...OP.i32_store(0),
-                  ...OP.i32_const(BT_LEFT_BASE), ...OP.get(12), ...OP.i32_add, ...OP.tee(14),
-                  ...OP.i32_load(0), ...OP.set(11),
-                ...OP.end,
-
+                ...OP.get(24), ...OP.i32_const(65535), ...OP.i32_and, ...OP.i32_const(2), ...OP.i32_shl,
+                ...OP.i32_load(PREV3_BASE), ...OP.set(24),
                 ...OP.br(0),
               ...OP.end,
             ...OP.end,
 
-            // Recover severed >=4-byte matches across full 32 KiB window via HEAD4/PREV4 beyond lastRecordedDist!
+            // 2b. 19-bit Alias-Free 64K-Ring BT4 (4-byte BST for len >= 4..258; zero 3-gram collision waste!)
+            ...OP.get(5), ...OP.i32_const(4), ...OP.i32_ge_s,
+            ...OP.if_(VOID),
+              ...OP.get(6), ...OP.i32_load(0, 0),
+              ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul, ...OP.i32_const(13), ...OP.i32_shr_u,
+              ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_const(HEAD4_BASE), ...OP.i32_add, ...OP.tee(10),
+              ...OP.i32_load(0), ...OP.tee(11), ...OP.set(33), // cur = q4 = *h4Off
+              ...OP.get(10), ...OP.get(4), ...OP.i32_store(0), // *h4Off = i
+
+              ...OP.get(4), ...OP.i32_const(65535), ...OP.i32_and, ...OP.i32_const(2), ...OP.i32_shl, ...OP.tee(12),
+              ...OP.get(33), ...OP.i32_store(PREV4_BASE),
+              ...OP.get(12), ...OP.i32_const(BT_LEFT_BASE), ...OP.i32_add, ...OP.set(13),
+              ...OP.get(12), ...OP.i32_const(BT_RIGHT_BASE), ...OP.i32_add, ...OP.set(14),
+              ...OP.i32_const(0), ...OP.set(15),
+              ...OP.i32_const(0), ...OP.set(16),
+              ...OP.get(1), ...OP.set(17), // steps = maxBtSteps
+
+              ...OP.block(VOID),
+                ...OP.loop(VOID),
+                  ...OP.get(11), ...OP.i32_const(0), ...OP.i32_lt_s,
+                  ...OP.if_(VOID),
+                    ...OP.get(13), ...OP.i32_const(-1), ...OP.i32_store(0),
+                    ...OP.get(14), ...OP.i32_const(-1), ...OP.i32_store(0),
+                    ...OP.br(2),
+                  ...OP.end,
+
+                  ...OP.get(4), ...OP.get(11), ...OP.i32_sub, ...OP.tee(19),
+                  ...OP.i32_const(32768), ...OP.i32_gt_s,
+                  ...OP.get(17), ...OP.i32_const(0), ...OP.i32_le_s,
+                  ...OP.i32_or,
+                  ...OP.if_(VOID),
+                    ...OP.get(13), ...OP.i32_const(-1), ...OP.i32_store(0),
+                    ...OP.get(14), ...OP.i32_const(-1), ...OP.i32_store(0),
+                    ...OP.br(2),
+                  ...OP.end,
+
+                  ...OP.get(17), ...OP.i32_const(1), ...OP.i32_sub, ...OP.set(17),
+                  ...OP.i32_const(RAW_BASE), ...OP.get(11), ...OP.i32_add, ...OP.set(20),
+
+                  ...OP.get(15), ...OP.get(16),
+                  ...OP.get(15), ...OP.get(16), ...OP.i32_lt_s,
+                  ...OP.select, ...OP.set(18),
+
+                  ...OP.get(20), ...OP.get(6), ...OP.get(18), ...OP.get(5), ...OP.call(0),
+                  ...OP.tee(18),
+
+                  ...OP.get(21), ...OP.i32_gt_s,
+                  ...OP.get(19), ...OP.get(41), ...OP.i32_gt_s, ...OP.i32_and,
+                  ...OP.if_(VOID),
+                    ...OP.get(18), ...OP.set(21),
+                    ...OP.get(19), ...OP.set(41),
+                    ...OP.i32_const(SCRATCH_PAIRS_BASE), ...OP.get(22), ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_add,
+                    ...OP.get(19), ...OP.i32_const(16), ...OP.i32_shl, ...OP.get(18), ...OP.i32_or,
+                    ...OP.i32_store(0),
+                    ...OP.get(22), ...OP.i32_const(1), ...OP.i32_add, ...OP.set(22),
+                  ...OP.end,
+
+                  ...OP.get(11), ...OP.i32_const(65535), ...OP.i32_and, ...OP.i32_const(2), ...OP.i32_shl, ...OP.set(12),
+
+                  ...OP.get(18), ...OP.get(5), ...OP.i32_ge_s,
+                  ...OP.if_(VOID),
+                    ...OP.get(13),
+                    ...OP.i32_const(BT_LEFT_BASE), ...OP.get(12), ...OP.i32_add, ...OP.i32_load(0),
+                    ...OP.i32_store(0),
+                    ...OP.get(14),
+                    ...OP.i32_const(BT_RIGHT_BASE), ...OP.get(12), ...OP.i32_add, ...OP.i32_load(0),
+                    ...OP.i32_store(0),
+                    ...OP.br(2),
+                  ...OP.end,
+
+                  ...OP.get(20), ...OP.get(18), ...OP.i32_add, ...OP.i32_load8_u(0),
+                  ...OP.get(6), ...OP.get(18), ...OP.i32_add, ...OP.i32_load8_u(0),
+                  ...OP.i32_lt_u,
+                  ...OP.if_(VOID),
+                    ...OP.get(18), ...OP.set(15),
+                    ...OP.get(13), ...OP.get(11), ...OP.i32_store(0),
+                    ...OP.i32_const(BT_RIGHT_BASE), ...OP.get(12), ...OP.i32_add, ...OP.tee(13),
+                    ...OP.i32_load(0), ...OP.set(11),
+                  ...OP.else_,
+                    ...OP.get(18), ...OP.set(16),
+                    ...OP.get(14), ...OP.get(11), ...OP.i32_store(0),
+                    ...OP.i32_const(BT_LEFT_BASE), ...OP.get(12), ...OP.i32_add, ...OP.tee(14),
+                    ...OP.i32_load(0), ...OP.set(11),
+                  ...OP.end,
+
+                  ...OP.br(0),
+                ...OP.end,
+              ...OP.end,
+            ...OP.end,
+
+            // 2c. Recover severed >=4-byte matches across full 32 KiB window via PREV4 beyond lastRecordedDist!
             ...OP.get(41), ...OP.i32_const(32768), ...OP.i32_lt_s,
             ...OP.get(21), ...OP.get(5), ...OP.i32_lt_s, ...OP.i32_and,
             ...OP.get(5), ...OP.i32_const(4), ...OP.i32_ge_s, ...OP.i32_and,
             ...OP.if_(VOID),
-              ...OP.i32_const(160), ...OP.set(34),
+              ...OP.i32_const(128), ...OP.set(34),
               ...OP.block(VOID),
                 ...OP.loop(VOID),
                   ...OP.get(33), ...OP.i32_const(0), ...OP.i32_lt_s, ...OP.br_if(1),
@@ -747,7 +791,7 @@ function buildWasmBytes(): Uint8Array {
               ...OP.end,
             ...OP.end,
 
-            // Probe exact vertical multiples candD = k * rowLen beyond lastRecordedDist across full 32 KiB window!
+            // 2d. Probe exact vertical multiples candD = k * rowLen beyond lastRecordedDist across full 32 KiB window!
             ...OP.get(41), ...OP.i32_const(32768), ...OP.i32_lt_s,
             ...OP.get(21), ...OP.get(5), ...OP.i32_lt_s, ...OP.i32_and,
             ...OP.get(35), ...OP.i32_const(0), ...OP.i32_gt_s, ...OP.i32_and,
@@ -782,21 +826,34 @@ function buildWasmBytes(): Uint8Array {
               ...OP.end,
             ...OP.end,
 
-            // If this is a Run-Start (4 <= fRunLen < maxLen), probe HEAD_RUN1 (+1 byte) + 256K-bucket 2-byte HEAD_RUN and merge
+            // 2e. Unified Run-Start probe & merge for period-1 (fRunLen >= 4) OR period-bpp (i - bppRunStart < bpp && bppRunLen >= 8)
+            ...OP.i32_const(0), ...OP.set(44),
             ...OP.get(8), ...OP.i32_const(4), ...OP.i32_ge_s,
-            ...OP.get(8), ...OP.get(5), ...OP.i32_lt_s,
-            ...OP.i32_and,
+            ...OP.get(8), ...OP.get(5), ...OP.i32_lt_s, ...OP.i32_and,
+            ...OP.if_(VOID),
+              ...OP.get(8), ...OP.set(44),
+            ...OP.else_,
+              ...OP.get(37), ...OP.i32_const(1), ...OP.i32_gt_s,
+              ...OP.get(4), ...OP.get(39), ...OP.i32_sub, ...OP.get(37), ...OP.i32_lt_s, ...OP.i32_and,
+              ...OP.get(43), ...OP.i32_const(8), ...OP.i32_ge_s, ...OP.i32_and,
+              ...OP.get(43), ...OP.get(5), ...OP.i32_lt_s, ...OP.i32_and,
+              ...OP.if_(VOID),
+                ...OP.get(43), ...OP.set(44),
+              ...OP.end,
+            ...OP.end,
+
+            ...OP.get(44), ...OP.i32_const(0), ...OP.i32_gt_s,
             ...OP.if_(VOID),
               ...OP.i32_const(0), ...OP.set(23), // cntRun = 0
-              ...OP.get(8), ...OP.set(30), // rBest = fRunLen
+              ...OP.get(44), ...OP.set(30), // rBest = actRunLen
               ...OP.i32_const(0), ...OP.set(26), // lastRunDist = 0
 
-              // 1. O(1) direct head lookup in HEAD_RUN1 for closest (fRunLen + 1) match
-              ...OP.get(8), ...OP.i32_const(16), ...OP.i32_shl,
+              // 1. O(1) direct head lookup in HEAD_RUN1 for closest (actRunLen + 1) match
+              ...OP.get(44), ...OP.i32_const(16), ...OP.i32_shl,
               ...OP.get(6), ...OP.i32_load8_u(0), ...OP.i32_const(8), ...OP.i32_shl, ...OP.i32_or,
-              ...OP.get(6), ...OP.get(8), ...OP.i32_add, ...OP.i32_load8_u(0), ...OP.i32_or,
+              ...OP.get(6), ...OP.get(44), ...OP.i32_add, ...OP.i32_load8_u(0), ...OP.i32_or,
               ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul,
-              ...OP.i32_const(14), ...OP.i32_shr_u, ...OP.i32_const(2), ...OP.i32_shl,
+              ...OP.i32_const(13), ...OP.i32_shr_u, ...OP.i32_const(2), ...OP.i32_shl,
               ...OP.i32_const(HEAD_RUN1_BASE), ...OP.i32_add, ...OP.tee(10),
               ...OP.i32_load(0), ...OP.set(24),
               ...OP.get(10), ...OP.get(4), ...OP.i32_store(0),
@@ -825,11 +882,11 @@ function buildWasmBytes(): Uint8Array {
                 ...OP.end,
               ...OP.end,
 
-              // 2. 256K-bucket 2-byte-transition HEAD_RUN chain
-              ...OP.get(8), ...OP.i32_const(8), ...OP.i32_shl, ...OP.get(6), ...OP.i32_load8_u(0), ...OP.i32_or,
-              ...OP.get(6), ...OP.get(8), ...OP.i32_add, ...OP.i32_load16_u(0, 0), ...OP.i32_const(0x27d4eb2d), ...OP.i32_mul,
+              // 2. 512K-bucket 2-byte-transition HEAD_RUN chain
+              ...OP.get(44), ...OP.i32_const(8), ...OP.i32_shl, ...OP.get(6), ...OP.i32_load8_u(0), ...OP.i32_or,
+              ...OP.get(6), ...OP.get(44), ...OP.i32_add, ...OP.i32_load16_u(0, 0), ...OP.i32_const(0x27d4eb2d), ...OP.i32_mul,
               ...OP.i32_xor, ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul,
-              ...OP.i32_const(14), ...OP.i32_shr_u, ...OP.i32_const(2), ...OP.i32_shl,
+              ...OP.i32_const(13), ...OP.i32_shr_u, ...OP.i32_const(2), ...OP.i32_shl,
               ...OP.i32_const(HEAD_RUN_BASE), ...OP.i32_add, ...OP.tee(10),
               ...OP.i32_load(0), ...OP.set(24),
               ...OP.get(10), ...OP.get(4), ...OP.i32_store(0),
@@ -935,15 +992,34 @@ function buildWasmBytes(): Uint8Array {
               ...OP.end,
             ...OP.end,
 
-            // Multi-Stride 2D Pareto Augmentation: inject exact 1*rowLen and 2*rowLen vertical matches!
+            // Multi-Stride 2D Pareto Augmentation: inject exact 1*rowLen, 2*rowLen, 3*rowLen (UI), d=bpp (UI bpp>1), and d=1 (1-bpp photo run-tail)!
             ...OP.get(35), ...OP.i32_const(0), ...OP.i32_gt_s,
             ...OP.if_(VOID),
               ...OP.get(35), ...OP.set(42),
               ...emitAugmentCandD(),
               ...OP.get(35), ...OP.i32_const(1), ...OP.i32_shl, ...OP.set(42),
               ...emitAugmentCandD(),
+              ...OP.get(37), ...OP.i32_const(1), ...OP.i32_gt_s,
+              ...OP.i32_const(IS_PHOTO_PARAM_BASE), ...OP.i32_load(0), ...OP.i32_eqz, ...OP.i32_and,
+              ...OP.if_(VOID),
+                ...OP.get(35), ...OP.i32_const(3), ...OP.i32_mul, ...OP.set(42),
+                ...emitAugmentCandD(),
+              ...OP.end,
             ...OP.end,
-            ...OP.end, // end isBpp258Interior else
+            ...OP.get(37), ...OP.i32_const(1), ...OP.i32_gt_s,
+            ...OP.i32_const(IS_PHOTO_PARAM_BASE), ...OP.i32_load(0), ...OP.i32_eqz, ...OP.i32_and,
+            ...OP.if_(VOID),
+              ...OP.get(37), ...OP.set(42),
+              ...emitAugmentCandD(),
+            ...OP.end,
+            ...OP.get(37), ...OP.i32_const(1), ...OP.i32_eq,
+            ...OP.i32_const(IS_PHOTO_PARAM_BASE), ...OP.i32_load(0), ...OP.i32_and,
+            ...OP.get(4), ...OP.get(38), ...OP.i32_gt_s, ...OP.i32_and,
+            ...OP.get(8), ...OP.i32_const(3), ...OP.i32_eq, ...OP.i32_and,
+            ...OP.if_(VOID),
+              ...OP.i32_const(1), ...OP.set(42),
+              ...emitAugmentCandD(),
+            ...OP.end,
           ...OP.end,
         ...OP.end,
 
@@ -1425,8 +1501,8 @@ function buildWasmBytes(): Uint8Array {
   // Function 6: buildDistanceChains(n: i32) -> void
   // Precomputes flat PREV3_BASE[0..n-1] and PREV4_BASE[0..n-1] for O(1) distance concentration passes
   const fnBuildDistanceChains = encodeFuncBody([[5, I32]], [
-    ...OP.i32_const(HEAD3_BASE), ...OP.i32_const(0xff), ...OP.i32_const(1048576), ...OP.mem_fill,
-    ...OP.i32_const(HEAD4_BASE), ...OP.i32_const(0xff), ...OP.i32_const(1048576), ...OP.mem_fill,
+    ...OP.i32_const(HEAD3_BASE), ...OP.i32_const(0xff), ...OP.i32_const(2097152), ...OP.mem_fill,
+    ...OP.i32_const(HEAD4_BASE), ...OP.i32_const(0xff), ...OP.i32_const(2097152), ...OP.mem_fill,
     ...OP.i32_const(0), ...OP.set(1), // i = 0
     ...OP.block(VOID),
       ...OP.loop(VOID),
@@ -1435,7 +1511,7 @@ function buildWasmBytes(): Uint8Array {
 
         ...OP.i32_load16_u(0, 0),
         ...OP.get(2), ...OP.i32_load8_u(2), ...OP.i32_const(16), ...OP.i32_shl, ...OP.i32_or,
-        ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul, ...OP.i32_const(14), ...OP.i32_shr_u,
+        ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul, ...OP.i32_const(13), ...OP.i32_shr_u,
         ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_const(HEAD3_BASE), ...OP.i32_add, ...OP.tee(3),
         ...OP.i32_load(0), ...OP.set(4),
         ...OP.get(3), ...OP.get(1), ...OP.i32_store(0),
@@ -1443,7 +1519,7 @@ function buildWasmBytes(): Uint8Array {
         ...OP.get(4), ...OP.i32_store(PREV3_BASE),
 
         ...OP.get(2), ...OP.i32_load(0, 0),
-        ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul, ...OP.i32_const(14), ...OP.i32_shr_u,
+        ...OP.i32_const(0x1e35a7bd), ...OP.i32_mul, ...OP.i32_const(13), ...OP.i32_shr_u,
         ...OP.i32_const(2), ...OP.i32_shl, ...OP.i32_const(HEAD4_BASE), ...OP.i32_add, ...OP.tee(3),
         ...OP.i32_load(0), ...OP.set(4),
         ...OP.get(3), ...OP.get(1), ...OP.i32_store(0),
@@ -1689,14 +1765,14 @@ function buildWasmBytes(): Uint8Array {
 
   const typeSec = section(1, [
     8,
-    0x60, 4, I32, I32, I32, I32, 1, I32, // 0: matchLen
-    0x60, 3, I32, I32, I32, 0,           // 1: precomputeFilters
-    0x60, 2, I32, I32, 0,                // 2: assembleRaw
-    0x60, 3, I32, I32, I32, 1, I32,      // 3: findAllMatches(n, maxBtSteps, maxRunSteps)
-    0x60, 2, I32, I32, 1, I32,           // 4: optimalParseBackward(n, numBlocks)
-    0x60, 1, I32, 1, I32,                // 5: extractTokens(n)
-    0x60, 1, I32, 0,                     // 6: buildDistanceChains(n)
-    0x60, 4, I32, I32, I32, I32, 1, I32, // 7: reselectDistances(n, tokCount, numBlocks, rowLen)
+    0x60, 4, I32, I32, I32, I32, 1, I32,      // 0: matchLen
+    0x60, 3, I32, I32, I32, 0,                // 1: precomputeFilters
+    0x60, 2, I32, I32, 0,                     // 2: assembleRaw
+    0x60, 3, I32, I32, I32, 1, I32,           // 3: findAllMatches(n, maxBtSteps, maxRunSteps)
+    0x60, 2, I32, I32, 1, I32,                // 4: optimalParseBackward(n, numBlocks)
+    0x60, 1, I32, 1, I32,                     // 5: extractTokens(n)
+    0x60, 1, I32, 0,                          // 6: buildDistanceChains(n)
+    0x60, 4, I32, I32, I32, I32, 1, I32,      // 7: reselectDistances(n, tokCount, numBlocks, rowLen)
   ]);
 
   const importSec = section(2, [
