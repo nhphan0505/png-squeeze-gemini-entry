@@ -1,5 +1,6 @@
 import {
   buildDynamicBlockSpec,
+  computeDynamicBlockBitsFast,
   computeFixedBlockBits,
   DIST_CODE,
   DIST_EXTRA,
@@ -20,6 +21,7 @@ import {
   getWasmKernels,
   LIT_FREQ_OUT_BASE,
   RAW_BASE,
+  ROW_LEN_PARAM_BASE,
   TOK_OFF_BASE,
   TOKENS_BASE,
   type WasmKernels,
@@ -147,7 +149,7 @@ function exactSliceBits(
   rawByteLen: number,
 ): number {
   litFreq[256] = 1;
-  const dynBits = buildDynamicBlockSpec(litFreq, distFreq).totalBits;
+  const dynBits = computeDynamicBlockBitsFast(litFreq, distFreq);
   const fixBits = computeFixedBlockBits(litFreq, distFreq);
   const numStored = Math.max(1, Math.ceil(rawByteLen / 65535));
   const storedBits = 4 + 32 + rawByteLen * 8 + (numStored - 1) * 40;
@@ -538,20 +540,41 @@ function refineBlocksRecursive(
     }
 
     if (bestMid !== -1) {
+      curL.fill(0);
+      curD.fill(0);
+      for (let t = bk.tokenStart; t < bestMid; t++) {
+        const c = tokens[t];
+        const d = c >>> 16;
+        if (d === 0) curL[raw[tokRawOff[t]]]++;
+        else {
+          curL[257 + LEN_CODE[c & 0xffff]]++;
+          curD[DIST_CODE[d]]++;
+        }
+      }
       for (const delta of [64, 16, 4, 1]) {
         for (const dir of [-1, 1]) {
           while (true) {
             const cand = bestMid + dir * delta;
             if (cand <= bk.tokenStart + 24 || cand >= bk.tokenEnd - 24) break;
-            curL.fill(0);
-            curD.fill(0);
-            for (let t = bk.tokenStart; t < cand; t++) {
-              const c = tokens[t];
-              const d = c >>> 16;
-              if (d === 0) curL[raw[tokRawOff[t]]]++;
-              else {
-                curL[257 + LEN_CODE[c & 0xffff]]++;
-                curD[DIST_CODE[d]]++;
+            if (dir === -1) {
+              for (let t = cand; t < bestMid; t++) {
+                const c = tokens[t];
+                const d = c >>> 16;
+                if (d === 0) curL[raw[tokRawOff[t]]]--;
+                else {
+                  curL[257 + LEN_CODE[c & 0xffff]]--;
+                  curD[DIST_CODE[d]]--;
+                }
+              }
+            } else {
+              for (let t = bestMid; t < cand; t++) {
+                const c = tokens[t];
+                const d = c >>> 16;
+                if (d === 0) curL[raw[tokRawOff[t]]]++;
+                else {
+                  curL[257 + LEN_CODE[c & 0xffff]]++;
+                  curD[DIST_CODE[d]]++;
+                }
               }
             }
             for (let s = 0; s < 286; s++) remL[s] = totL[s] - curL[s];
@@ -563,6 +586,27 @@ function refineBlocksRecursive(
               bestBits = b;
               bestMid = cand;
             } else {
+              if (dir === -1) {
+                for (let t = cand; t < bestMid; t++) {
+                  const c = tokens[t];
+                  const d = c >>> 16;
+                  if (d === 0) curL[raw[tokRawOff[t]]]++;
+                  else {
+                    curL[257 + LEN_CODE[c & 0xffff]]++;
+                    curD[DIST_CODE[d]]++;
+                  }
+                }
+              } else {
+                for (let t = bestMid; t < cand; t++) {
+                  const c = tokens[t];
+                  const d = c >>> 16;
+                  if (d === 0) curL[raw[tokRawOff[t]]]--;
+                  else {
+                    curL[257 + LEN_CODE[c & 0xffff]]--;
+                    curD[DIST_CODE[d]]--;
+                  }
+                }
+              }
               break;
             }
           }
@@ -632,6 +676,20 @@ function concentrateDistancesInWasm(
           k.i32[dcBase + dc] = (spec.distLengths[dc] > 0 ? spec.distLengths[dc] : 15) + DIST_EXTRA[dc];
           k.i32[dfBase + dc] = df[dc];
         }
+        let canImpMask = 0;
+        for (let dc = 0; dc < 30; dc++) {
+          const c = k.i32[dcBase + dc];
+          const f2 = df[dc] * 2;
+          for (let odc = 0; odc < 30; odc++) {
+            if (odc === dc) continue;
+            const oc = k.i32[dcBase + odc];
+            if (oc < c || (oc === c && df[odc] > f2)) {
+              canImpMask |= 1 << dc;
+              break;
+            }
+          }
+        }
+        k.i32[dcBase + 30] = canImpMask;
       }
     }
     const chg = k.reselectDistances(n, tokCount, numBlks, rowLen);
@@ -668,7 +726,8 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
 
   const rawView = k.u8.subarray(RAW_BASE, RAW_BASE + n);
 
-  // 1. Precompute Alias-Free 64K-Ring 256K-BT3 + HEAD4 + Symmetric Run-Transition Pareto Matches & Flat PREV3/PREV4 Chains ONCE!
+  // 1. Precompute Alias-Free 64K-Ring 256K-BT3 + HEAD4 + rowLen Pareto Matches & Zero-Clog-Free PREV3/PREV4 Chains ONCE!
+  k.i32[ROW_LEN_PARAM_BASE >> 2] = rowLen;
   k.findAllMatches(n, btSteps, runSteps);
   k.buildDistanceChains(n);
 
@@ -745,7 +804,8 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       const blocks = splitBlocksOptimal(rawView, p.tokens, p.tokRawOff, p.count, splitHintBytes, 48);
       return new Uint8Array(measureZlibExactBytes(rawView, p.tokens, blocks));
     }
-    let blocks = splitBlocksOptimal(rawView, p.tokens, p.tokRawOff, p.count, splitHintBytes);
+    const splitChunks = p.count > 36000 ? 96 : 64;
+    let blocks = splitBlocksOptimal(rawView, p.tokens, p.tokRawOff, p.count, splitHintBytes, splitChunks);
     blocks = refineBlocksRecursive(rawView, p.tokens, p.tokRawOff, blocks);
     concentrateDistancesInWasm(k, rawView, n, p.tokens, p.tokRawOff, p.count, blocks, rowLen, 2);
     const candBytes = measureZlibExactBytes(rawView, p.tokens, blocks);
@@ -830,7 +890,7 @@ export function compressRawInWasm(n: number, opts: DeflateOptions = {}): Uint8Ar
       const baseToks = bestTokensSnapshot!;
       const baseOff = bestTokRawOffSnapshot!;
       const baseCnt = bestTokCount;
-      let reSplitBlocks = splitBlocksOptimal(rawView, baseToks, baseOff, baseCnt, splitHintBytes, 96);
+      let reSplitBlocks = splitBlocksOptimal(rawView, baseToks, baseOff, baseCnt, splitHintBytes, baseCnt > 36000 ? 96 : 64);
       reSplitBlocks = refineBlocksRecursive(rawView, baseToks, baseOff, reSplitBlocks);
       const splitCopy = baseToks.slice(0, baseCnt);
       concentrateDistancesInWasm(k, rawView, n, splitCopy, baseOff, baseCnt, reSplitBlocks, rowLen, 3);

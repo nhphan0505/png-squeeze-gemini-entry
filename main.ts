@@ -9,11 +9,48 @@ import {
   type ColourForm,
   decodePng,
   extractCandidateForms,
+  paeth,
   verifyLosslessPng,
 } from './src/png.ts';
-import { FILTER_PLAN_BASE, getWasmKernels, RAW_BASE, SAMPLES_BASE } from './src/wasm.ts';
+import {
+  FILTER_PLAN_BASE,
+  getWasmKernels,
+  MAX_WASM_HEIGHT,
+  MAX_WASM_RAW_BYTES,
+  RAW_BASE,
+  SAMPLES_BASE,
+} from './src/wasm.ts';
 
 process.umask(0o022);
+
+function encodeSafeJsPng(width: number, height: number, form: ColourForm): Uint8Array {
+  const bpp = form.bpp;
+  const stride = width * bpp;
+  const rowLen = stride + 1;
+  const raw = new Uint8Array(height * rowLen);
+  const src = form.samples;
+  if (form.colourType === 3) {
+    for (let y = 0; y < height; y++) {
+      raw[y * rowLen] = 0;
+      raw.set(src.subarray(y * stride, (y + 1) * stride), y * rowLen + 1);
+    }
+  } else {
+    for (let y = 0; y < height; y++) {
+      const dstOff = y * rowLen + 1;
+      const curOff = y * stride;
+      const prevOff = (y - 1) * stride;
+      raw[y * rowLen] = 4;
+      for (let i = 0; i < stride; i++) {
+        const a = i >= bpp ? src[curOff + i - bpp] : 0;
+        const b = y > 0 ? src[prevOff + i] : 0;
+        const c = y > 0 && i >= bpp ? src[prevOff + i - bpp] : 0;
+        raw[dstOff + i] = (src[curOff + i] - paeth(a, b, c)) & 0xff;
+      }
+    }
+  }
+  const z = new Uint8Array(deflateSync(raw, { level: 9, memLevel: 9 }));
+  return buildPngFile(width, height, form, z);
+}
 
 interface Finalist {
   form: ColourForm;
@@ -24,7 +61,12 @@ interface Finalist {
   exactUpMask: Uint8Array;
 }
 
-function extractRegimeSplitHints(plan: Uint8Array, exactUpMask: Uint8Array, rowLen: number): number[] {
+function extractRegimeSplitHints(
+  plan: Uint8Array,
+  exactUpMask: Uint8Array,
+  rowLen: number,
+  uiTransitionOnly: boolean,
+): number[] {
   const hints: number[] = [];
   let lastY = 0;
   let prevEffFt = plan[0];
@@ -32,7 +74,7 @@ function extractRegimeSplitHints(plan: Uint8Array, exactUpMask: Uint8Array, rowL
     const effFt = plan[y] === 2 && exactUpMask[y] === 1 ? prevEffFt : plan[y];
     const prevUi = prevEffFt === 0;
     const curUi = effFt === 0;
-    if ((prevUi !== curUi || (effFt !== prevEffFt && y - lastY >= 16)) && y - lastY >= 8) {
+    if ((prevUi !== curUi || (!uiTransitionOnly && effFt !== prevEffFt && y - lastY >= 16)) && y - lastY >= 8) {
       hints.push(y * rowLen);
       lastY = y;
     }
@@ -41,8 +83,23 @@ function extractRegimeSplitHints(plan: Uint8Array, exactUpMask: Uint8Array, rowL
   return hints;
 }
 
+function splitHintsForPlan(planName: string, plan: Uint8Array, exactUpMask: Uint8Array, rowLen: number): number[] {
+  if (planName.startsWith('pure')) {
+    const h = extractRegimeSplitHints(plan, exactUpMask, rowLen, true);
+    return h.length >= 4 ? h : [];
+  }
+  if (planName.startsWith('bilat') || planName.startsWith('uiViterbi')) {
+    return extractRegimeSplitHints(plan, exactUpMask, rowLen, false);
+  }
+  return [];
+}
+
 export function squeezePng(width: number, height: number, rgba: Uint8Array): Uint8Array {
   const forms = extractCandidateForms(width, height, rgba);
+  const maxBpp = forms.reduce((m, f) => (f.bpp > m ? f.bpp : m), 1);
+  if (height > MAX_WASM_HEIGHT || height * (width * maxBpp + 1) > MAX_WASM_RAW_BYTES) {
+    return encodeSafeJsPng(width, height, forms[0]);
+  }
   const k = getWasmKernels();
 
   const finalists: Finalist[] = [];
@@ -82,14 +139,13 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
       const bpp = f.form.bpp;
       const rowLen = width * bpp + 1;
       const n = height * rowLen;
-      k.u8.set(f.form.samples, SAMPLES_BASE);
-      k.precomputeFilters(width, height, bpp);
+      if (forms.length > 1) {
+        k.u8.set(f.form.samples, SAMPLES_BASE);
+        k.precomputeFilters(width, height, bpp);
+      }
       k.u8.set(f.plan, FILTER_PLAN_BASE);
       k.assembleRaw(height, rowLen);
-      const splitHintBytes =
-        f.planName.startsWith('dictBrute') || f.planName.startsWith('pure')
-          ? []
-          : extractRegimeSplitHints(f.plan, f.exactUpMask, rowLen);
+      const splitHintBytes = splitHintsForPlan(f.planName, f.plan, f.exactUpMask, rowLen);
       const zFast = compressRawInWasm(n, {
         btSteps: 160,
         runSteps: 32,
@@ -115,15 +171,14 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
   const rowLen = stride + 1;
   const n = height * rowLen;
 
-  k.u8.set(fin.form.samples, SAMPLES_BASE);
-  k.precomputeFilters(width, height, bpp);
+  if (forms.length > 1) {
+    k.u8.set(fin.form.samples, SAMPLES_BASE);
+    k.precomputeFilters(width, height, bpp);
+  }
   k.u8.set(fin.plan, FILTER_PLAN_BASE);
   k.assembleRaw(height, rowLen);
 
-  const splitHintBytes =
-    fin.planName.startsWith('dictBrute') || fin.planName.startsWith('pure')
-      ? []
-      : extractRegimeSplitHints(fin.plan, fin.exactUpMask, rowLen);
+  const splitHintBytes = splitHintsForPlan(fin.planName, fin.plan, fin.exactUpMask, rowLen);
   const isClean1Bpp = bpp === 1 && !fin.isPhoto;
   const isDensePhoto = fin.estTotalBytes > 210000;
 
@@ -131,8 +186,8 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
     n,
     isClean1Bpp
       ? {
-          btSteps: 576,
-          runSteps: 80,
+          btSteps: 288,
+          runSteps: 56,
           seedMode: 'fixed',
           basinIters: 2,
           multiBlockIters: 3,
@@ -142,19 +197,19 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
         }
       : isDensePhoto
         ? {
-            btSteps: 144,
-            runSteps: 40,
+            btSteps: 128,
+            runSteps: 32,
             seedMode: bpp > 1 ? 'chunked' : 'fixed',
-            basinIters: 2,
-            multiBlockIters: 1,
+            basinIters: 1,
+            multiBlockIters: 2,
             postSplitReparse: false,
             splitHintBytes,
             rowLen,
           }
         : fin.isPhoto
           ? {
-              btSteps: bpp === 1 ? 448 : 208,
-              runSteps: 56,
+              btSteps: bpp === 1 ? 384 : 160,
+              runSteps: 48,
               seedMode: bpp > 1 ? 'chunked' : 'fixed',
               basinIters: bpp === 1 ? 3 : 2,
               multiBlockIters: 3,
@@ -163,12 +218,12 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
               rowLen,
             }
           : {
-              btSteps: 224,
-              runSteps: 56,
+              btSteps: 176,
+              runSteps: 48,
               seedMode: 'fixed',
               basinIters: 2,
               multiBlockIters: 2,
-              postSplitReparse: fin.estTotalBytes <= 58000,
+              postSplitReparse: true,
               splitHintBytes,
               rowLen,
             },
@@ -186,9 +241,7 @@ export function squeezePng(width: number, height: number, rgba: Uint8Array): Uin
   if (verifyLosslessPng(candPng, width, height, rgba)) {
     return candPng;
   }
-  const rawSlice = k.u8.subarray(RAW_BASE, RAW_BASE + n);
-  const zlibFallback = new Uint8Array(deflateSync(rawSlice, { level: 9, memLevel: 9 }));
-  return buildPngFile(width, height, fin.form, zlibFallback);
+  return encodeSafeJsPng(width, height, fin.form);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

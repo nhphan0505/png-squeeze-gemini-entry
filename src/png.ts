@@ -267,7 +267,6 @@ interface PaletteColour {
   a: number;
   key: number;
   count: number;
-  origIdx: number;
 }
 
 function findTransparentKey(rgba: Uint8Array, grey: boolean): number | null {
@@ -355,13 +354,9 @@ export function extractCandidateForms(width: number, height: number, rgba: Uint8
 
   if (!tooMany && colourMap.size >= 1 && (!grey || colourMap.size <= 24)) {
     const colours: PaletteColour[] = [];
-    const keyToOrig = new Map<number, number>();
-    let idx = 0;
     for (const [k, count] of colourMap.entries()) {
       const b = new Uint8Array(Uint32Array.of(k).buffer);
-      keyToOrig.set(k, idx);
-      colours.push({ r: b[0], g: b[1], b: b[2], a: b[3], key: k, count, origIdx: idx });
-      idx++;
+      colours.push({ r: b[0], g: b[1], b: b[2], a: b[3], key: k, count });
     }
 
     const trans = colours.filter((c) => c.a !== 255).sort((x, y) => x.a - y.a || y.count - x.count || x.key - y.key);

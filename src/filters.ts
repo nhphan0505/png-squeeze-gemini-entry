@@ -281,8 +281,6 @@ function buildDictBruteRowPlan(
 
 /**
  * Pure 4-State Macro-Band Viterbi DP (`[0, 1, 2, 4]`, free of `exactUp0` zero-run dilution) + Exact 1-Row Boundary Snapping!
- * Essential for clean gradient/gallery hybrids like `i008` and `i007` where pure `None(0)` must stay unpolluted on UI bands
- * while `Up(2)` / `Sub(1)` / `Paeth(4)` captures embedded photo galleries or soft-shadow strips.
  */
 function buildPure4ViterbiPlan(
   height: number,
@@ -382,7 +380,6 @@ function buildPure4ViterbiPlan(
     for (let ry = y0; ry < y1; ry++) plan[ry] = ft;
   }
 
-  // Exact 1-Row Boundary Snapping
   k.u8.set(plan, FILTER_PLAN_BASE);
   k.assembleRaw(height, rowLen);
 
@@ -459,9 +456,13 @@ function buildPure5ViterbiPlan(
     const h = Math.min(bandH, height - y);
     const sBytes = h * rowLen;
     let bestPrevDp = 1e18;
+    let bestPrevPm = 0;
     if (g > 0) {
       for (let pm = 0; pm < M; pm++) {
-        if (dp[(g - 1) * M + pm] < bestPrevDp) bestPrevDp = dp[(g - 1) * M + pm];
+        if (dp[(g - 1) * M + pm] < bestPrevDp) {
+          bestPrevDp = dp[(g - 1) * M + pm];
+          bestPrevPm = pm;
+        }
       }
     }
 
@@ -558,8 +559,8 @@ function buildPure5ViterbiPlan(
         k.u8.copyWithin(RAW_BASE + ry * rowLen, src, src + rowLen);
       }
       const sl = k.u8.subarray(RAW_BASE + winStartOff, RAW_BASE + winEndOff);
-      const b0 = deflateSync(sl, dict ? { level: 5, strategy: 0, dictionary: dict } : { level: 5, strategy: 0 }).length;
-      const b1 = deflateSync(sl, dict ? { level: 5, strategy: 1, dictionary: dict } : { level: 5, strategy: 1 }).length;
+      const b0 = deflateSync(sl, dict ? { level: 5, memLevel: 9, strategy: 0, dictionary: dict } : { level: 5, memLevel: 9, strategy: 0 }).length;
+      const b1 = deflateSync(sl, dict ? { level: 5, memLevel: 9, strategy: 1, dictionary: dict } : { level: 5, memLevel: 9, strategy: 1 }).length;
       const b = b0 < b1 ? b0 : b1;
       if (b < bestBytes) {
         bestBytes = b;
@@ -829,13 +830,164 @@ export interface FilterCandidateResult {
   exactUpMask: Uint8Array;
 }
 
+/**
+ * 6-State UI/Gradient Macro-Band Viterbi DP (`[0, 1, 2, 3, 4, exactUp0]`) with 2-parent pruning + 1-row boundary snapping.
+ */
+function buildUiViterbi6Plan(
+  height: number,
+  rowLen: number,
+  bandH: number,
+  switchPen: number,
+  exactUpMask: Uint8Array,
+): Uint8Array {
+  const k = getWasmKernels();
+  const planeSize = height * rowLen;
+  const M = 6;
+  const G = Math.ceil(height / bandH);
+  const dp = new Float64Array(G * M).fill(1e18);
+  const par = new Int32Array(G * M);
+  let tails = Array.from({ length: M }, () => new Uint8Array(32768));
+  const tailL = new Int32Array(M);
+  let nextTails = Array.from({ length: M }, () => new Uint8Array(32768));
+  const nextTailL = new Int32Array(M);
+  const bandBuf = new Uint8Array(bandH * rowLen);
+
+  for (let g = 0; g < G; g++) {
+    const y = g * bandH;
+    const h = Math.min(bandH, height - y);
+    const sBytes = h * rowLen;
+    let bestPrevDp = 1e18;
+    let bestPrevPm = 0;
+    if (g > 0) {
+      for (let pm = 0; pm < M; pm++) {
+        if (dp[(g - 1) * M + pm] < bestPrevDp) {
+          bestPrevDp = dp[(g - 1) * M + pm];
+          bestPrevPm = pm;
+        }
+      }
+    }
+
+    for (let m = 0; m < M; m++) {
+      let sl: Uint8Array;
+      if (m < 5) {
+        sl = k.u8.subarray(FILT_BASE + m * planeSize + y * rowLen, FILT_BASE + m * planeSize + (y + h) * rowLen);
+      } else {
+        for (let r = 0; r < h; r++) {
+          const ry = y + r;
+          const ft = exactUpMask[ry] ? 2 : 0;
+          const src = FILT_BASE + ft * planeSize + ry * rowLen;
+          bandBuf.set(k.u8.subarray(src, src + rowLen), r * rowLen);
+        }
+        sl = bandBuf.subarray(0, sBytes);
+      }
+
+      if (g === 0) {
+        dp[m] = deflateSync(sl, { level: 6, memLevel: 9, strategy: 0 }).length;
+        const keep = Math.min(32768, sBytes);
+        nextTails[m].set(sl.subarray(sBytes - keep, sBytes), 0);
+        nextTailL[m] = keep;
+      } else {
+        let bestVal = 1e18;
+        let winPm = m;
+        const isUiM = m === 0 || m === 5;
+        for (let pm = 0; pm < M; pm++) {
+          if (pm !== m && pm !== bestPrevPm) continue;
+          const dict = tails[pm].subarray(0, tailL[pm]);
+          const c = deflateSync(sl, { level: 6, memLevel: 9, strategy: 0, dictionary: dict }).length;
+          const isUiPm = pm === 0 || pm === 5;
+          const pen = pm === m ? 0 : isUiM !== isUiPm ? switchPen : 12;
+          const cand = dp[(g - 1) * M + pm] + c + pen;
+          if (cand < bestVal) {
+            bestVal = cand;
+            winPm = pm;
+          }
+        }
+        dp[g * M + m] = bestVal;
+        par[g * M + m] = winPm;
+
+        if (sBytes >= 32768) {
+          nextTails[m].set(sl.subarray(sBytes - 32768, sBytes), 0);
+          nextTailL[m] = 32768;
+        } else {
+          const prevLen = tailL[winPm];
+          const keepOld = Math.min(prevLen, 32768 - sBytes);
+          if (keepOld > 0) nextTails[m].set(tails[winPm].subarray(prevLen - keepOld, prevLen), 0);
+          nextTails[m].set(sl, keepOld);
+          nextTailL[m] = keepOld + sBytes;
+        }
+      }
+    }
+
+    const tmp = tails;
+    tails = nextTails;
+    nextTails = tmp;
+    tailL.set(nextTailL);
+  }
+
+  const bandModes = new Int32Array(G);
+  let curM = 0;
+  for (let m = 1; m < M; m++) if (dp[(G - 1) * M + m] < dp[(G - 1) * M + curM]) curM = m;
+  for (let g = G - 1; g >= 0; g--) {
+    bandModes[g] = curM;
+    curM = par[g * M + curM];
+  }
+
+  const plan = new Uint8Array(height);
+  const modeFt = (m: number, ry: number) => (m < 5 ? m : exactUpMask[ry] ? 2 : 0);
+  for (let g = 0; g < G; g++) {
+    for (let ry = g * bandH; ry < Math.min(height, (g + 1) * bandH); ry++) {
+      plan[ry] = modeFt(bandModes[g], ry);
+    }
+  }
+
+  k.u8.set(plan, FILTER_PLAN_BASE);
+  k.assembleRaw(height, rowLen);
+
+  for (let g = 1; g < G; g++) {
+    if (bandModes[g - 1] === bandModes[g]) continue;
+    const mA = bandModes[g - 1];
+    const mB = bandModes[g];
+    const nomY = g * bandH;
+    const rad = bandH - 1;
+    const loY = Math.max((g - 1) * bandH + 1, nomY - rad);
+    const hiY = Math.min(Math.min(height - 1, (g + 1) * bandH - 1), nomY + rad);
+    const w0 = Math.max(0, loY - 8) * rowLen;
+    const w1 = Math.min(height, hiY + 8) * rowLen;
+    const dict = w0 === 0 ? undefined : k.u8.subarray(RAW_BASE + Math.max(0, w0 - 32768), RAW_BASE + w0);
+    let bestSy = nomY;
+    let bestB = 1e9;
+    for (let sy = loY; sy <= hiY + 1; sy++) {
+      for (let ry = loY; ry <= hiY; ry++) {
+        const ft = ry < sy ? modeFt(mA, ry) : modeFt(mB, ry);
+        plan[ry] = ft;
+        const src = FILT_BASE + ft * planeSize + ry * rowLen;
+        k.u8.copyWithin(RAW_BASE + ry * rowLen, src, src + rowLen);
+      }
+      const sl = k.u8.subarray(RAW_BASE + w0, RAW_BASE + w1);
+      const b = deflateSync(sl, dict ? { level: 6, memLevel: 9, strategy: 0, dictionary: dict } : { level: 6, memLevel: 9, strategy: 0 }).length;
+      if (b < bestB) {
+        bestB = b;
+        bestSy = sy;
+      }
+    }
+    for (let ry = loY; ry <= hiY; ry++) {
+      const ft = ry < bestSy ? modeFt(mA, ry) : modeFt(mB, ry);
+      plan[ry] = ft;
+      const src = FILT_BASE + ft * planeSize + ry * rowLen;
+      k.u8.copyWithin(RAW_BASE + ry * rowLen, src, src + rowLen);
+    }
+  }
+
+  return plan;
+}
+
 export function findBestFilterPlans(
   width: number,
   height: number,
   bpp: number,
   samples: Uint8Array,
   isPalette: boolean,
-  fastSecondaryPalette = false,
+  _fastSecondaryPalette = false,
 ): FilterCandidateResult[] {
   const k = getWasmKernels();
   const stride = width * bpp;
@@ -845,59 +997,26 @@ export function findBestFilterPlans(
   k.u8.set(samples, SAMPLES_BASE);
   k.precomputeFilters(width, height, bpp);
 
-  const minsumPlan = new Uint8Array(height);
-  const pairsPlan = new Uint8Array(height);
+  // O(height) early-exit exactUpMask & exactUpZeros detection on Filter 2 plane
   const exactUpZeros = new Uint32Array(height);
   const exactUpMask = new Uint8Array(height);
-  const seenPairs = new Uint32Array(65536);
-  let stamp = 1;
-
-  for (let y = 0; y < height; y++) {
-    let bestSum = 1e18;
-    let bestSumFt = 0;
-    let bestPairs = 1e18;
-    let bestPairsFt = 0;
-
-    for (let ft = 0; ft < 5; ft++) {
-      const rowOff = FILT_BASE + ft * planeSize + y * rowLen + 1;
-      let s = 0;
-      let zeros = 0;
-      for (let i = 0; i < stride; i++) {
-        const v = k.u8[rowOff + i];
-        if (v === 0) zeros++;
-        s += v < 128 ? v : 256 - v;
-      }
-      if (ft === 2) {
-        exactUpZeros[y] = zeros;
-        if (y > 0 && zeros === stride) exactUpMask[y] = 1;
-      }
-      if (s < bestSum) {
-        bestSum = s;
-        bestSumFt = ft;
-      }
-
-      stamp++;
-      let pCnt = 0;
-      let prevB = k.u8[rowOff];
-      for (let i = 1; i < stride; i++) {
-        const curB = k.u8[rowOff + i];
-        const pair = (prevB << 8) | curB;
-        prevB = curB;
-        if (seenPairs[pair] !== stamp) {
-          seenPairs[pair] = stamp;
-          pCnt++;
-        }
-      }
-      if (pCnt < bestPairs) {
-        bestPairs = pCnt;
-        bestPairsFt = ft;
+  const exactUp0 = new Uint8Array(height);
+  const f2Base = FILT_BASE + 2 * planeSize;
+  for (let y = 1; y < height; y++) {
+    const rowOff = f2Base + y * rowLen + 1;
+    let eq = true;
+    for (let i = 0; i < stride; i++) {
+      if (k.u8[rowOff + i] !== 0) {
+        eq = false;
+        break;
       }
     }
-    minsumPlan[y] = bestSumFt;
-    pairsPlan[y] = bestPairsFt;
+    if (eq) {
+      exactUpMask[y] = 1;
+      exactUpZeros[y] = stride;
+      exactUp0[y] = 2;
+    }
   }
-
-  const candidates: Array<{ name: string; plan: Uint8Array }> = [];
 
   const fixedPlans: Uint8Array[] = [];
   for (let ft = 0; ft < 5; ft++) {
@@ -905,38 +1024,57 @@ export function findBestFilterPlans(
     p.fill(ft);
     if (ft === 2 && height > 0) p[0] = 0;
     fixedPlans.push(p);
-    if (!isPalette || ft !== 3) addUniquePlan(candidates, `fixed-${ft}`, p);
   }
 
-  addUniquePlan(candidates, 'minsum', minsumPlan);
-  addUniquePlan(candidates, 'pairs', pairsPlan);
-
-  const exactUp0 = new Uint8Array(height);
-  for (let y = 0; y < height; y++) {
-    exactUp0[y] = exactUpMask[y] ? 2 : 0;
-  }
-  addUniquePlan(candidates, 'exactUp-0', exactUp0);
-
-  for (const baseFt of isPalette ? [0, 1] : [0, 1, 4]) {
-    if (baseFt !== 0) {
-      const exactUp = new Uint8Array(height);
-      for (let y = 0; y < height; y++) {
-        exactUp[y] = exactUpMask[y] ? 2 : baseFt;
-      }
-      addUniquePlan(candidates, `exactUp-${baseFt}`, exactUp);
-    }
-
-    const streakUp = new Uint8Array(height);
+  const computePairsAndMinsum = (needMinsum: boolean): { pairsPlan: Uint8Array; minsumPlan: Uint8Array } => {
+    const minsumPlan = new Uint8Array(height);
+    const pairsPlan = new Uint8Array(height);
+    const seenPairs = new Uint32Array(65536);
+    let stamp = 1;
     for (let y = 0; y < height; y++) {
-      const curEq = exactUpMask[y] === 1;
-      const adjEq = (y > 1 && exactUpMask[y - 1] === 1) || (y + 1 < height && exactUpMask[y + 1] === 1);
-      streakUp[y] = curEq && adjEq ? 2 : baseFt;
+      let bestSum = 1e18;
+      let bestSumFt = 0;
+      let bestPairs = 1e18;
+      let bestPairsFt = 0;
+      for (let ft = 0; ft < 5; ft++) {
+        const rowOff = FILT_BASE + ft * planeSize + y * rowLen + 1;
+        if (needMinsum) {
+          let s = 0;
+          for (let i = 0; i < stride; i++) {
+            const v = k.u8[rowOff + i];
+            s += v < 128 ? v : 256 - v;
+          }
+          if (s < bestSum) {
+            bestSum = s;
+            bestSumFt = ft;
+          }
+        }
+        stamp++;
+        let pCnt = 0;
+        let prevB = k.u8[rowOff];
+        for (let i = 1; i < stride; i++) {
+          const curB = k.u8[rowOff + i];
+          const pair = (prevB << 8) | curB;
+          prevB = curB;
+          if (seenPairs[pair] !== stamp) {
+            seenPairs[pair] = stamp;
+            pCnt++;
+          }
+        }
+        if (pCnt < bestPairs) {
+          bestPairs = pCnt;
+          bestPairsFt = ft;
+        }
+      }
+      minsumPlan[y] = bestSumFt;
+      pairsPlan[y] = bestPairsFt;
     }
-    addUniquePlan(candidates, `streak2Up-${baseFt}`, streakUp);
-  }
+    return { pairsPlan, minsumPlan };
+  };
 
   // Regime A: Compact 1-bpp Palette Screenshot (i001, i005)
   if (isPalette) {
+    const { pairsPlan } = computePairsAndMinsum(false);
     const bilat = buildBilateralWindowPlan(height, rowLen, stride, exactUpZeros, pairsPlan, fixedPlans[0], [36, 12, 4], 6);
     return [
       {
@@ -950,52 +1088,74 @@ export function findBestFilterPlans(
   }
 
   // Detect Photo-Dominant (i003, i004, i006) vs UI/Gradient/Hybrid Screenshot (i002, i007, i008)
+  const evLv = bpp <= 2 ? 6 : 5;
   const rawView = k.u8.subarray(RAW_BASE, RAW_BASE + planeSize);
+  k.u8.set(fixedPlans[0], FILTER_PLAN_BASE);
+  k.assembleRaw(height, rowLen);
+  const evF0 = deflateSync(rawView, { level: evLv, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).length;
   k.u8.set(exactUp0, FILTER_PLAN_BASE);
   k.assembleRaw(height, rowLen);
-  const ev0Bytes = deflateSync(rawView, { level: 5, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).length;
+  const evEx0 = deflateSync(rawView, { level: evLv, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).length;
+  const ev0Bytes = evF0 < evEx0 ? evF0 : evEx0;
 
   k.u8.set(fixedPlans[4], FILTER_PLAN_BASE);
   k.assembleRaw(height, rowLen);
-  const ev4S0 = deflateSync(rawView, { level: 5, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).length;
-  const ev4S1 = deflateSync(rawView, { level: 5, memLevel: 8, strategy: constants.Z_FILTERED }).length;
+  const ev4S0 = deflateSync(rawView, { level: evLv, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).length;
+  const ev4S1 = deflateSync(rawView, { level: evLv, memLevel: 8, strategy: constants.Z_FILTERED }).length;
   const ev4Bytes = ev4S1 < ev4S0 ? ev4S1 : ev4S0;
   const isPhotoDominant = ev4Bytes < ev0Bytes;
 
   // Regime B: Photo-Dominant Screenshot (i003, i004, i006, and full-screen photos)
   if (isPhotoDominant) {
     const photoCandidates: Array<{ name: string; plan: Uint8Array }> = [];
-    addUniquePlan(photoCandidates, 'pairs', pairsPlan);
+    let pairsPlan: Uint8Array | null = null;
 
     if (bpp <= 2) {
-      for (const ft of [1, 2, 4]) addUniquePlan(photoCandidates, `fixed-${ft}`, fixedPlans[ft]);
-      addUniquePlan(photoCandidates, 'minsum', minsumPlan);
+      const pm = computePairsAndMinsum(true);
+      pairsPlan = pm.pairsPlan;
+      addUniquePlan(photoCandidates, 'pairs', pm.pairsPlan);
+      for (const ft of [0, 1, 2, 4]) addUniquePlan(photoCandidates, `fixed-${ft}`, fixedPlans[ft]);
+      addUniquePlan(photoCandidates, 'minsum', pm.minsumPlan);
 
       const bruteS0 = buildDictBruteRowPlan(height, rowLen, [0, 1, 2, 3, 4], constants.Z_DEFAULT_STRATEGY, 20480);
       addUniquePlan(photoCandidates, 'dictBrute-s0', bruteS0);
     } else {
-      // Pure 5-filter [0,1,2,3,4] Macro-Band Viterbi+Snap already strictly contains fixed-[0..4] as zero-switch paths
-      const pure5H8 = buildPure5ViterbiPlan(height, rowLen, 8, 44);
-      addUniquePlan(photoCandidates, 'pure5Viterbi-H8', pure5H8);
-
-      const pure5H12 = buildPure5ViterbiPlan(height, rowLen, 12, 48);
-      addUniquePlan(photoCandidates, 'pure5Viterbi-H12', pure5H12);
+      // Single adaptive Pure 5-filter [0,1,2,3,4] Macro-Band Viterbi+Snap (H=12 on dense photos, H=8 on hybrid UI+photo)
+      const useH12 = ev4Bytes > 155000;
+      const pure5 = buildPure5ViterbiPlan(height, rowLen, useH12 ? 12 : 8, useH12 ? 48 : 44);
+      return [
+        {
+          name: useH12 ? 'pure5Viterbi-H12' : 'pure5Viterbi-H8',
+          plan: pure5,
+          estBytes: ev4Bytes,
+          isPhoto: true,
+          exactUpMask,
+        },
+      ];
     }
+
+    const evalPhoto = (p: Uint8Array): number => {
+      k.u8.set(p, FILTER_PLAN_BASE);
+      k.assembleRaw(height, rowLen);
+      const b0 = deflateSync(rawView, { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }).length;
+      const b1 = deflateSync(rawView, { level: 6, memLevel: 8, strategy: constants.Z_FILTERED }).length;
+      return b1 < b0 ? b1 : b0;
+    };
 
     const scored = photoCandidates.map((c) => ({
       name: c.name,
       plan: c.plan,
-      estBytes: evalPlanBandedZlibBytes(height, rowLen, c.plan, undefined, 5).bytes,
+      estBytes: evalPhoto(c.plan),
       isPhoto: true,
       exactUpMask,
     }));
     scored.sort((a, b) => a.estBytes - b.estBytes);
 
     const bestSeed = scored[0];
-    if (bpp <= 2 && bestSeed.estBytes < 210000) {
+    if (bpp <= 2 && bestSeed.estBytes < 210000 && pairsPlan !== null) {
       const pol = polishPlanPhotoDictZlib(height, rowLen, stride, bestSeed.plan, pairsPlan, exactUpZeros, 8, 5, 5);
       if (!arraysEqual(pol, bestSeed.plan)) {
-        const polBytes = evalPlanBandedZlibBytes(height, rowLen, pol, undefined, 5).bytes;
+        const polBytes = evalPhoto(pol);
         if (polBytes < bestSeed.estBytes) {
           scored.push({ name: `${bestSeed.name}+pol8`, plan: pol, estBytes: polBytes, isPhoto: true, exactUpMask });
           scored.sort((a, b) => a.estBytes - b.estBytes);
@@ -1006,18 +1166,6 @@ export function findBestFilterPlans(
   }
 
   // Regime C: UI / Gradient / Hybrid-Gallery Screenshot (i002, i007, i008)
-  const uiCandidates: Array<{ name: string; plan: Uint8Array }> = [];
-  for (const ft of [0, 1, 2, 4]) addUniquePlan(uiCandidates, `fixed-${ft}`, fixedPlans[ft]);
-  addUniquePlan(uiCandidates, 'minsum', minsumPlan);
-  addUniquePlan(uiCandidates, 'pairs', pairsPlan);
-  addUniquePlan(uiCandidates, 'exactUp-0', exactUp0);
-
-  const pairsExactUp = pairsPlan.slice();
-  for (let y = 1; y < height; y++) {
-    if (exactUpMask[y]) pairsExactUp[y] = 2;
-  }
-  addUniquePlan(uiCandidates, 'pairs-exactUp', pairsExactUp);
-
   const evalUiFull = (p: Uint8Array, lv: number): number => {
     k.u8.set(p, FILTER_PLAN_BASE);
     k.assembleRaw(height, rowLen);
@@ -1028,10 +1176,28 @@ export function findBestFilterPlans(
     }).length;
   };
 
+  const { pairsPlan } = computePairsAndMinsum(false);
   const bF0 = evalUiFull(fixedPlans[0], 6);
   const bPairs = evalUiFull(pairsPlan, 6);
   const domStrat = constants.Z_DEFAULT_STRATEGY;
   const hasGradientBands = bPairs < bF0;
+
+  // Prune dominated full-frame `evalUiFull(..., 6)` calls: keep only relevant seeds!
+  const uiCandidates: Array<{ name: string; plan: Uint8Array; preScored?: number }> = [
+    { name: 'fixed-0', plan: fixedPlans[0], preScored: bF0 },
+    { name: 'pairs', plan: pairsPlan, preScored: bPairs },
+  ];
+  addUniquePlan(uiCandidates, 'exactUp-0', exactUp0);
+  if (hasGradientBands) {
+    const { minsumPlan } = computePairsAndMinsum(true);
+    for (const ft of [1, 2, 4]) addUniquePlan(uiCandidates, `fixed-${ft}`, fixedPlans[ft]);
+    addUniquePlan(uiCandidates, 'minsum', minsumPlan);
+    const pairsExactUp = pairsPlan.slice();
+    for (let y = 1; y < height; y++) {
+      if (exactUpMask[y]) pairsExactUp[y] = 2;
+    }
+    addUniquePlan(uiCandidates, 'pairs-exactUp', pairsExactUp);
+  }
 
   const margScales = hasGradientBands ? [12, 3, 1] : [16, 4];
   for (const sh of margScales) {
@@ -1039,7 +1205,10 @@ export function findBestFilterPlans(
     addUniquePlan(uiCandidates, `margZ-H${sh}`, mp);
   }
 
-  if (bpp === 4 && ev4Bytes <= ev0Bytes * 1.06) {
+  if (bpp === 3) {
+    const uiVit6 = buildUiViterbi6Plan(height, rowLen, 8, 42, exactUpMask);
+    addUniquePlan(uiCandidates, 'uiViterbi6-H8', uiVit6);
+  } else if (bpp === 4 && ev4Bytes <= ev0Bytes * 1.06) {
     const pure5Ui = buildPure5ViterbiPlan(height, rowLen, 12, 48);
     addUniquePlan(uiCandidates, 'pure5Viterbi-ui', pure5Ui);
   }
@@ -1048,14 +1217,14 @@ export function findBestFilterPlans(
   const scored: Array<FilterCandidateResult & { strat: number }> = uiCandidates.map((c) => ({
     name: c.name,
     plan: c.plan,
-    estBytes: evalUiFull(c.plan, evalLv),
+    estBytes: c.preScored ?? evalUiFull(c.plan, evalLv),
     strat: domStrat,
     isPhoto: false,
     exactUpMask,
   }));
   scored.sort((a, b) => a.estBytes - b.estBytes);
 
-  // Continuous-Window Causal-Cone Polish + 1-Row Transition Snapping on Top Distinct Winners
+  // Continuous-Window Causal-Cone Polish + 1-Row Transition Snapping on Top Non-Viterbi Winners
   const topCount =
     bpp === 1 || bpp === 4
       ? 1
@@ -1066,6 +1235,7 @@ export function findBestFilterPlans(
   const backLo = bpp === 1 ? 10 : 5;
   for (let i = 0; i < topCount; i++) {
     const seed = scored[i];
+    if (seed.name.startsWith('uiViterbi') || seed.name.startsWith('pure')) continue;
     let pol = polishPlanContinuousZlib(height, rowLen, stride, seed.plan, pairsPlan, exactUpZeros, 16, backHi, backHi, seed.strat);
     pol = polishPlanContinuousZlib(height, rowLen, stride, pol, pairsPlan, exactUpZeros, 4, backLo, backLo, seed.strat);
     if (bpp === 3) {

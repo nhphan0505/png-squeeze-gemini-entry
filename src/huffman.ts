@@ -92,99 +92,254 @@ export function buildCanonicalCodes(lengths: Uint8Array): Uint16Array {
 export const FIXED_LIT_LEN_CODES = buildCanonicalCodes(FIXED_LIT_LEN_LENGTHS);
 export const FIXED_DIST_CODES = buildCanonicalCodes(FIXED_DIST_LENGTHS);
 
+const PM_SYMS = new Int32Array(288);
+const PM_SORTED_W = new Float64Array(288);
+const PM_BUF_A = new Float64Array(576);
+const PM_BUF_B = new Float64Array(576);
+const PM_IS_PKG = new Uint8Array(16 * 576);
+const PM_LEAF_CNT = new Uint8Array(288);
+const SHELL_GAPS = [57, 23, 10, 4, 1];
+
 /**
- * Exact Length-Limited Canonical Huffman via Package-Merge (Katajainen / Larmore-Hirschberg).
+ * Exact Length-Limited Canonical Huffman via Zero-Allocation Package-Merge (Katajainen / Larmore-Hirschberg).
  * Guarantees optimal bit lengths <= maxBits for arbitrary symbol frequencies.
  */
-export function buildCodeLengths(freqs: Uint32Array, numSyms: number, maxBits: number): Uint8Array {
-  const lengths = new Uint8Array(numSyms);
-  const activeSyms: number[] = [];
+export function buildCodeLengths(
+  freqs: Uint32Array,
+  numSyms: number,
+  maxBits: number,
+  out?: Uint8Array,
+): Uint8Array {
+  const lengths = out ?? new Uint8Array(numSyms);
+  if (out) lengths.fill(0, 0, numSyms);
+  let m = 0;
   for (let i = 0; i < numSyms; i++) {
-    if (freqs[i] > 0) activeSyms.push(i);
+    if (freqs[i] > 0) PM_SYMS[m++] = i;
   }
-  const m = activeSyms.length;
   if (m === 0) return lengths;
   if (m === 1) {
-    lengths[activeSyms[0]] = 1;
+    lengths[PM_SYMS[0]] = 1;
     return lengths;
   }
 
-  activeSyms.sort((a, b) => freqs[a] - freqs[b] || a - b);
-  const sortedWeights = new Float64Array(m);
-  for (let i = 0; i < m; i++) sortedWeights[i] = freqs[activeSyms[i]];
-
-  const effectiveMaxBits = maxBits;
-  if ((1 << effectiveMaxBits) < m) {
-    throw new Error(`Too many symbols ${m} for maxBits ${effectiveMaxBits}`);
+  for (let gi = 0; gi < 5; gi++) {
+    const gap = SHELL_GAPS[gi];
+    for (let i = gap; i < m; i++) {
+      const sym = PM_SYMS[i];
+      const fw = freqs[sym];
+      let j = i;
+      while (j >= gap) {
+        const prevSym = PM_SYMS[j - gap];
+        const pfw = freqs[prevSym];
+        if (pfw > fw || (pfw === fw && prevSym > sym)) {
+          PM_SYMS[j] = prevSym;
+          j -= gap;
+        } else {
+          break;
+        }
+      }
+      PM_SYMS[j] = sym;
+    }
   }
 
-  // Package-Merge across effectiveMaxBits levels:
-  // At level d (0 .. maxBits-1), items are either a leaf i (0..m-1) or a merged pair of two items from level d-1.
-  // Store for each level the weights and whether item k is a package (true -> took 2 items from previous level).
-  const levelIsPkg: Uint8Array[] = new Array(effectiveMaxBits);
-  let prevWeights = sortedWeights;
+  for (let i = 0; i < m; i++) PM_SORTED_W[i] = freqs[PM_SYMS[i]];
 
-  for (let d = 0; d < effectiveMaxBits; d++) {
-    if (d === 0) {
-      levelIsPkg[0] = new Uint8Array(m); // all leaves (0)
-      continue;
-    }
-    const numPairs = prevWeights.length >> 1;
+  if ((1 << maxBits) < m) {
+    throw new Error(`Too many symbols ${m} for maxBits ${maxBits}`);
+  }
+
+  PM_IS_PKG.fill(0, 0, m);
+  let prevW = PM_SORTED_W;
+  let prevLen = m;
+
+  for (let d = 1; d < maxBits; d++) {
+    const numPairs = prevLen >> 1;
     const total = m + numPairs;
-    const curWeights = new Float64Array(total);
-    const curIsPkg = new Uint8Array(total);
+    const curW = (d & 1) === 1 ? PM_BUF_A : PM_BUF_B;
+    const pkgBase = d * 576;
     let li = 0;
     let pi = 0;
-    let out = 0;
+    let outIdx = 0;
     while (li < m && pi < numPairs) {
-      const lw = sortedWeights[li];
-      const pw = prevWeights[pi * 2] + prevWeights[pi * 2 + 1];
-      // Tie-break leaves before packages for shallower trees
+      const lw = PM_SORTED_W[li];
+      const pw = prevW[pi * 2] + prevW[pi * 2 + 1];
       if (lw <= pw) {
-        curWeights[out] = lw;
-        curIsPkg[out] = 0;
+        curW[outIdx] = lw;
+        PM_IS_PKG[pkgBase + outIdx] = 0;
         li++;
       } else {
-        curWeights[out] = pw;
-        curIsPkg[out] = 1;
+        curW[outIdx] = pw;
+        PM_IS_PKG[pkgBase + outIdx] = 1;
         pi++;
       }
-      out++;
+      outIdx++;
     }
     while (li < m) {
-      curWeights[out] = sortedWeights[li++];
-      curIsPkg[out] = 0;
-      out++;
+      curW[outIdx] = PM_SORTED_W[li++];
+      PM_IS_PKG[pkgBase + outIdx] = 0;
+      outIdx++;
     }
     while (pi < numPairs) {
-      curWeights[out] = prevWeights[pi * 2] + prevWeights[pi * 2 + 1];
-      curIsPkg[out] = 1;
+      curW[outIdx] = prevW[pi * 2] + prevW[pi * 2 + 1];
+      PM_IS_PKG[pkgBase + outIdx] = 1;
       pi++;
-      out++;
+      outIdx++;
     }
-    levelIsPkg[d] = curIsPkg;
-    prevWeights = curWeights;
+    prevW = curW;
+    prevLen = total;
   }
 
-  // Take 2*(m - 1) smallest items at the top level and trace down to count leaf occurrences
   let take = 2 * (m - 1);
-  const leafCounts = new Uint8Array(m);
-  for (let d = effectiveMaxBits - 1; d >= 0; d--) {
-    const isPkg = levelIsPkg[d];
+  PM_LEAF_CNT.fill(0, 0, m);
+  for (let d = maxBits - 1; d >= 0; d--) {
+    const pkgBase = d * 576;
     let pkgTaken = 0;
     let leafTaken = 0;
     for (let k = 0; k < take; k++) {
-      if (isPkg[k] === 1) pkgTaken++;
+      if (PM_IS_PKG[pkgBase + k] === 1) pkgTaken++;
       else leafTaken++;
     }
-    for (let j = 0; j < leafTaken; j++) leafCounts[j]++;
+    for (let j = 0; j < leafTaken; j++) PM_LEAF_CNT[j]++;
     take = pkgTaken * 2;
   }
 
   for (let j = 0; j < m; j++) {
-    lengths[activeSyms[j]] = leafCounts[j];
+    lengths[PM_SYMS[j]] = PM_LEAF_CNT[j];
   }
   return lengths;
+}
+
+const RLE_VARIANTS: ReadonlyArray<[number, number]> = [
+  [3, 3],
+  [4, 3],
+  [999, 3],
+  [3, 4],
+];
+
+const FAST_LL = new Uint8Array(286);
+const FAST_DL = new Uint8Array(30);
+const FAST_COMB = new Uint8Array(320);
+const FAST_PRE_FREQ = new Uint32Array(19);
+const FAST_PRE_LEN = new Uint8Array(19);
+
+function scorePrecodeFreqsFast(freqs: Uint32Array): number {
+  let activePre = 0;
+  let singlePre = -1;
+  for (let p = 0; p < 19; p++) {
+    if (freqs[p] > 0) {
+      activePre++;
+      singlePre = p;
+    }
+  }
+  if (activePre === 1) {
+    FAST_PRE_LEN.fill(0);
+    FAST_PRE_LEN[singlePre] = 1;
+    FAST_PRE_LEN[singlePre === 0 ? 8 : 0] = 1;
+  } else {
+    buildCodeLengths(freqs, 19, 7, FAST_PRE_LEN);
+  }
+  let hclen = 19;
+  while (hclen > 4 && FAST_PRE_LEN[PRECODE_ORDER[hclen - 1]] === 0) hclen--;
+  let hBits = 17 + hclen * 3;
+  for (let p = 0; p < 19; p++) {
+    const f = freqs[p];
+    if (f > 0) {
+      const extraB = p === 16 ? 2 : p === 17 ? 3 : p === 18 ? 7 : 0;
+      hBits += f * (FAST_PRE_LEN[p] + extraB);
+    }
+  }
+  return hBits;
+}
+
+/**
+ * Zero-allocation exact 15-bit Dynamic Huffman bit-length evaluator for hot block-splitting inner loops.
+ */
+export function computeDynamicBlockBitsFast(litFreq: Uint32Array, distFreq: Uint32Array): number {
+  if (litFreq[256] === 0) litFreq[256] = 1;
+  buildCodeLengths(litFreq, 286, 15, FAST_LL);
+
+  let activeDist = 0;
+  let singleDistSym = -1;
+  for (let d = 0; d < 30; d++) {
+    if (distFreq[d] > 0) {
+      activeDist++;
+      singleDistSym = d;
+    }
+  }
+  if (activeDist === 0) {
+    FAST_DL.fill(0);
+  } else if (activeDist === 1) {
+    FAST_DL.fill(0);
+    FAST_DL[singleDistSym] = 1;
+    FAST_DL[singleDistSym === 0 ? 1 : 0] = 1;
+  } else {
+    buildCodeLengths(distFreq, 30, 15, FAST_DL);
+  }
+
+  let hlit = 286;
+  while (hlit > 257 && FAST_LL[hlit - 1] === 0) hlit--;
+  let hdist = 30;
+  while (hdist > 1 && FAST_DL[hdist - 1] === 0) hdist--;
+
+  const combLen = hlit + hdist;
+  for (let i = 0; i < hlit; i++) FAST_COMB[i] = FAST_LL[i];
+  for (let i = 0; i < hdist; i++) FAST_COMB[hlit + i] = FAST_DL[i];
+
+  let payloadBits = 0;
+  for (let s = 0; s < 257; s++) {
+    const f = litFreq[s];
+    if (f > 0) payloadBits += f * FAST_LL[s];
+  }
+  for (let s = 257; s < 286; s++) {
+    const f = litFreq[s];
+    if (f > 0) payloadBits += f * (FAST_LL[s] + LEN_EXTRA[s - 257]);
+  }
+  for (let s = 0; s < 30; s++) {
+    const f = distFreq[s];
+    if (f > 0) payloadBits += f * (FAST_DL[s] + DIST_EXTRA[s]);
+  }
+
+  let bestHBits = 1e9;
+  for (let v = 0; v < 4; v++) {
+    const minRepeat16 = RLE_VARIANTS[v][0];
+    const minZero17 = RLE_VARIANTS[v][1];
+    FAST_PRE_FREQ.fill(0);
+    let i = 0;
+    while (i < combLen) {
+      const val = FAST_COMB[i];
+      let run = 1;
+      while (i + run < combLen && FAST_COMB[i + run] === val) run++;
+      if (val === 0) {
+        let rem = run;
+        while (rem >= 11) {
+          const step = rem > 138 ? 138 : rem;
+          FAST_PRE_FREQ[18]++;
+          rem -= step;
+        }
+        if (rem >= minZero17 && rem >= 3) {
+          FAST_PRE_FREQ[17]++;
+          rem = 0;
+        }
+        if (rem > 0) FAST_PRE_FREQ[0] += rem;
+      } else {
+        FAST_PRE_FREQ[val]++;
+        let rem = run - 1;
+        if (rem >= minRepeat16) {
+          while (rem >= 3) {
+            const step = rem > 6 ? 6 : rem;
+            FAST_PRE_FREQ[16]++;
+            rem -= step;
+          }
+        }
+        if (rem > 0) FAST_PRE_FREQ[val] += rem;
+      }
+      i += run;
+    }
+    const hb = scorePrecodeFreqsFast(FAST_PRE_FREQ);
+    if (hb < bestHBits) bestHBits = hb;
+  }
+
+  return bestHBits + payloadBits;
 }
 
 interface PrecodeStream {
@@ -274,44 +429,38 @@ export interface EncodedDynamicHeader {
   totalBits: number;
 }
 
-const RLE_VARIANTS: ReadonlyArray<[number, number]> = [
-  [3, 3],
-  [4, 3],
-  [999, 3],
-  [3, 4],
-];
+const DP_SYM_COST = new Float64Array(19);
+const DP_RUN_ENDS = new Int32Array(320);
+const DP_COST = new Float64Array(321);
+const DP_CHOICE_SYM = new Uint8Array(320);
+const DP_CHOICE_STEP = new Uint8Array(320);
+const DP_CHOICE_EXTRA = new Uint8Array(320);
 
 function encodePrecodeOptimalDp(combined: Uint8Array, seedPreLengths: Uint8Array): PrecodeStream {
   const n = combined.length;
-  const symCost = new Float64Array(19);
   for (let s = 0; s < 19; s++) {
-    symCost[s] = seedPreLengths[s] > 0 ? seedPreLengths[s] : 6.5;
+    DP_SYM_COST[s] = seedPreLengths[s] > 0 ? seedPreLengths[s] : 6.5;
   }
 
-  const runEnds = new Int32Array(n);
   for (let i = n - 1; i >= 0; i--) {
-    runEnds[i] = i + 1 < n && combined[i + 1] === combined[i] ? runEnds[i + 1] : i + 1;
+    DP_RUN_ENDS[i] = i + 1 < n && combined[i + 1] === combined[i] ? DP_RUN_ENDS[i + 1] : i + 1;
   }
 
-  const dp = new Float64Array(n + 1);
-  const choiceSym = new Uint8Array(n);
-  const choiceStep = new Uint8Array(n);
-  const choiceExtra = new Uint8Array(n);
-
+  DP_COST[n] = 0;
   for (let i = n - 1; i >= 0; i--) {
     const v = combined[i];
-    const rem = runEnds[i] - i;
+    const rem = DP_RUN_ENDS[i] - i;
 
-    let best = symCost[v] + dp[i + 1];
+    let best = DP_SYM_COST[v] + DP_COST[i + 1];
     let bSym = v;
     let bStep = 1;
     let bExtra = 0;
 
     if (v === 0) {
       const max17 = rem < 10 ? rem : 10;
-      const c17 = symCost[17] + 3;
+      const c17 = DP_SYM_COST[17] + 3;
       for (let step = 3; step <= max17; step++) {
-        const cand = c17 + dp[i + step];
+        const cand = c17 + DP_COST[i + step];
         if (cand < best) {
           best = cand;
           bSym = 17;
@@ -320,9 +469,9 @@ function encodePrecodeOptimalDp(combined: Uint8Array, seedPreLengths: Uint8Array
         }
       }
       const max18 = rem < 138 ? rem : 138;
-      const c18 = symCost[18] + 7;
+      const c18 = DP_SYM_COST[18] + 7;
       for (let step = 11; step <= max18; step++) {
-        const cand = c18 + dp[i + step];
+        const cand = c18 + DP_COST[i + step];
         if (cand < best) {
           best = cand;
           bSym = 18;
@@ -332,9 +481,9 @@ function encodePrecodeOptimalDp(combined: Uint8Array, seedPreLengths: Uint8Array
       }
     } else if (i > 0 && combined[i - 1] === v && rem >= 3) {
       const max16 = rem < 6 ? rem : 6;
-      const c16 = symCost[16] + 2;
+      const c16 = DP_SYM_COST[16] + 2;
       for (let step = 3; step <= max16; step++) {
-        const cand = c16 + dp[i + step];
+        const cand = c16 + DP_COST[i + step];
         if (cand < best) {
           best = cand;
           bSym = 16;
@@ -344,10 +493,10 @@ function encodePrecodeOptimalDp(combined: Uint8Array, seedPreLengths: Uint8Array
       }
     }
 
-    dp[i] = best;
-    choiceSym[i] = bSym;
-    choiceStep[i] = bStep;
-    choiceExtra[i] = bExtra;
+    DP_COST[i] = best;
+    DP_CHOICE_SYM[i] = bSym;
+    DP_CHOICE_STEP[i] = bStep;
+    DP_CHOICE_EXTRA[i] = bExtra;
   }
 
   const syms = new Uint8Array(n);
@@ -356,12 +505,12 @@ function encodePrecodeOptimalDp(combined: Uint8Array, seedPreLengths: Uint8Array
   let count = 0;
   let pos = 0;
   while (pos < n) {
-    const s = choiceSym[pos];
+    const s = DP_CHOICE_SYM[pos];
     syms[count] = s;
-    extra[count] = choiceExtra[pos];
+    extra[count] = DP_CHOICE_EXTRA[pos];
     freqs[s]++;
     count++;
-    pos += choiceStep[pos];
+    pos += DP_CHOICE_STEP[pos];
   }
   return { syms, extra, count, freqs };
 }
@@ -398,34 +547,13 @@ function scorePrecodeStream(rle: PrecodeStream): { hBits: number; preLengths: Ui
   return { hBits, preLengths, hclen };
 }
 
-function buildDynamicBlockSpecForCaps(
+function encodeBestHeaderFromLengths(
   litFreq: Uint32Array,
   distFreq: Uint32Array,
-  maxLitBits: number,
-  maxDistBits: number,
+  litLenLengths: Uint8Array,
+  distLengths: Uint8Array,
   exactRleDp: boolean,
 ): EncodedDynamicHeader {
-  const litLenLengths = buildCodeLengths(litFreq, 286, maxLitBits);
-
-  let activeDist = 0;
-  let singleDistSym = -1;
-  for (let d = 0; d < 30; d++) {
-    if (distFreq[d] > 0) {
-      activeDist++;
-      singleDistSym = d;
-    }
-  }
-  let distLengths: Uint8Array;
-  if (activeDist === 0) {
-    distLengths = new Uint8Array(30);
-  } else if (activeDist === 1) {
-    distLengths = new Uint8Array(30);
-    distLengths[singleDistSym] = 1;
-    distLengths[singleDistSym === 0 ? 1 : 0] = 1;
-  } else {
-    distLengths = buildCodeLengths(distFreq, 30, maxDistBits);
-  }
-
   let hlit = 286;
   while (hlit > 257 && litLenLengths[hlit - 1] === 0) hlit--;
   let hdist = 30;
@@ -493,6 +621,87 @@ function buildDynamicBlockSpecForCaps(
   };
 }
 
+function buildDynamicBlockSpecForCaps(
+  litFreq: Uint32Array,
+  distFreq: Uint32Array,
+  maxLitBits: number,
+  maxDistBits: number,
+  exactRleDp: boolean,
+): EncodedDynamicHeader {
+  const litLenLengths = buildCodeLengths(litFreq, 286, maxLitBits);
+
+  let activeDist = 0;
+  let singleDistSym = -1;
+  for (let d = 0; d < 30; d++) {
+    if (distFreq[d] > 0) {
+      activeDist++;
+      singleDistSym = d;
+    }
+  }
+  let distLengths: Uint8Array;
+  if (activeDist === 0) {
+    distLengths = new Uint8Array(30);
+  } else if (activeDist === 1) {
+    distLengths = new Uint8Array(30);
+    distLengths[singleDistSym] = 1;
+    distLengths[singleDistSym === 0 ? 1 : 0] = 1;
+  } else {
+    distLengths = buildCodeLengths(distFreq, 30, maxDistBits);
+  }
+
+  return encodeBestHeaderFromLengths(litFreq, distFreq, litLenLengths, distLengths, exactRleDp);
+}
+
+/**
+ * Kraft-Exact Pair-Swap Precode RLE Repair: swaps codeword lengths `L` <-> `L+1` within the same
+ * tree when extending/bridging an `L`-run in the header saves more precode bits than the payload delta.
+ */
+function repairHeaderRleKraftExact(
+  litFreq: Uint32Array,
+  distFreq: Uint32Array,
+  seed: EncodedDynamicHeader,
+): EncodedDynamicHeader {
+  let best = seed;
+  const ll = seed.litLenLengths.slice();
+  const dl = seed.distLengths.slice();
+  const hlit = seed.hlit;
+
+  for (let u = 0; u < hlit; u++) {
+    const lu = ll[u];
+    if (lu < 2) continue;
+    const targetL = lu - 1;
+    const leftMatch = u > 0 && ll[u - 1] === targetL;
+    const rightMatch = u + 1 < hlit && ll[u + 1] === targetL;
+    if (!leftMatch && !rightMatch) continue;
+
+    // Find lowest-frequency isolated donor v with ll[v] === targetL
+    let bestV = -1;
+    let bestVf = 0x7fffffff;
+    for (let v = 0; v < hlit; v++) {
+      if (v === u || ll[v] !== targetL) continue;
+      if ((v > 0 && ll[v - 1] === targetL) || (v + 1 < hlit && ll[v + 1] === targetL)) continue;
+      const vf = litFreq[v];
+      if (vf < bestVf) {
+        bestVf = vf;
+        bestV = v;
+      }
+    }
+    if (bestV === -1 || bestVf - litFreq[u] > 4) continue;
+
+    ll[u] = targetL;
+    ll[bestV] = lu;
+    const cand = encodeBestHeaderFromLengths(litFreq, distFreq, ll.slice(), dl, true);
+    if (cand.totalBits < best.totalBits) {
+      best = cand;
+    } else {
+      ll[u] = lu;
+      ll[bestV] = targetL;
+    }
+  }
+
+  return best;
+}
+
 export function buildDynamicBlockSpec(
   litFreq: Uint32Array,
   distFreq: Uint32Array,
@@ -507,15 +716,27 @@ export function buildDynamicBlockSpec(
   let activeDist = 0;
   for (let d = 0; d < 30; d++) if (distFreq[d] > 0) activeDist++;
 
-  // Test shallower maxBits caps (trims PRECODE_ORDER tail 13/14/15 and boosts RLE symbol 16 repeats)
+  let winLitCap = 15;
   for (const cap of [14, 13, 12, 11]) {
     if ((1 << cap) < activeLit || (activeDist >= 2 && (1 << cap) < activeDist)) break;
     const cand = buildDynamicBlockSpecForCaps(litFreq, distFreq, cap, cap, true);
     if (cand.totalBits < best.totalBits) {
       best = cand;
+      winLitCap = cap;
     }
   }
-  return best;
+
+  if (activeDist >= 2) {
+    for (const dCap of [11, 10, 9, 8]) {
+      if (dCap >= winLitCap || (1 << dCap) < activeDist) continue;
+      const cand = buildDynamicBlockSpecForCaps(litFreq, distFreq, winLitCap, dCap, true);
+      if (cand.totalBits < best.totalBits) {
+        best = cand;
+      }
+    }
+  }
+
+  return repairHeaderRleKraftExact(litFreq, distFreq, best);
 }
 
 export function computeFixedBlockBits(litFreq: Uint32Array, distFreq: Uint32Array): number {
@@ -648,7 +869,7 @@ export function measureZlibExactBytes(
     }
     litFreq[256] = 1;
 
-    const dynBits = buildDynamicBlockSpec(litFreq, distFreq, true).totalBits;
+    const dynBits = computeDynamicBlockBitsFast(litFreq, distFreq);
     const fixedBits = computeFixedBlockBits(litFreq, distFreq);
     const numStoredChunks = Math.max(1, Math.ceil(rawLen / 65535));
     const curBitMod8 = bitOffset & 7;
